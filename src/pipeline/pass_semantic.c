@@ -665,7 +665,8 @@ static void sem_process_def_edges(cbm_pipeline_ctx_t *ctx, const CBMDefinition *
                 }
             }
             const cbm_gbuf_node_t *base_node = cbm_gbuf_find_by_qn(ctx->gbuf, base_qn);
-            if (base_node && node->id != base_node->id) {
+            if (base_node && node->id != base_node->id &&
+                !cbm_suppress_xml_base(lang, base_node->file_path)) {
                 /* A base that resolves to an Interface is an IMPLEMENTS relation
                  * (Java `implements`, C# `: IFace`, TS `implements`); a Class/
                  * Type/Enum base is plain INHERITS. Keyed off the target NODE's

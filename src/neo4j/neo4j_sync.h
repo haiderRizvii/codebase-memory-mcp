@@ -86,6 +86,16 @@ int cbm_neo4j_sidecar_remove(const char *db_path);
  * Idempotent. */
 int cbm_neo4j_ensure_schema(cbm_neo4j_t *c);
 
+/* Fulltext index over ext_calls / ext_bases: who, in any project, names a
+ * type or method by its full name. Example (query_graph, native):
+ *   MATCH (d:CbmNode {db: $db, gen: $gen, name: 'charge'}) WHERE d.fqn IS NOT NULL
+ *   CALL db.index.fulltext.queryNodes('cbm_ext_refs', 'ext_calls:"' + d.fqn + '"')
+ *   YIELD node AS c
+ *   MATCH (p:CbmProject {name: c.db, gen: c.gen})
+ *   RETURN c.project, c.qualified_name
+ * The last MATCH skips the rows of a generation that is not published. */
+#define CBM_NEO4J_EXT_REFS_INDEX "cbm_ext_refs"
+
 /* Bring Neo4j's copy of the database at db_path (db = project) up to date:
  * a delta when the local record allows it, otherwise every node and edge.
  * On success, *generation_out (optional) receives the SQLite store

@@ -1501,6 +1501,11 @@ bool cbm_suppress_cross_language_ref(CBMLanguage caller_lang, const char *target
     return true;
 }
 
+bool cbm_suppress_xml_base(CBMLanguage lang, const char *base_file_path) {
+    return lang != CBM_LANG_XML && base_file_path && base_file_path[0] &&
+           cbm_language_for_filename(path_basename(base_file_path)) == CBM_LANG_XML;
+}
+
 bool cbm_suppress_bare_field_ref(CBMLanguage lang, bool is_member_access,
                                  const char *target_label) {
     /* #1942/#1962: a bare Go identifier can never denote a struct field —

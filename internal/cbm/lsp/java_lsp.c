@@ -484,6 +484,109 @@ static const CBMType *parse_type_arguments(JavaLSPContext *ctx, TSNode targs_nod
 
 /* ── Type-name resolution (JLS §6.5) ──────────────────────────────── */
 
+/* A type declared in the project: the cross registrar and the own-file pass
+ * stamp namespace_qn on every project type; the JDK seed leaves it NULL. */
+static bool java_is_project_type(const CBMRegisteredType *rt) {
+    return rt && rt->namespace_qn && rt->namespace_qn[0];
+}
+
+/* A QN of this project: it starts with the module QN's first segment. */
+static bool java_is_path_qn(const JavaLSPContext *ctx, const char *qn) {
+    const char *mod = ctx->module_qn;
+    if (!mod || !mod[0]) {
+        return false;
+    }
+    size_t n = strcspn(mod, ".");
+    return strncmp(qn, mod, n) == 0 && (qn[n] == '.' || qn[n] == '\0');
+}
+
+/* The full name the file's own `import com.acme.b.B;` spells for `B`. NULL
+ * when no single-type import names it. */
+static const char *java_import_spelled(JavaLSPContext *ctx, const char *name) {
+    for (int i = java_import_first(ctx, name); i >= 0; i = java_import_next(ctx, name, i)) {
+        const char *target = ctx->import_target_qns[i];
+        if (ctx->import_kinds[i] == CBM_JAVA_IMPORT_TYPE && target &&
+            !java_is_path_qn(ctx, target)) {
+            return target;
+        }
+    }
+    return NULL;
+}
+
+/* False when the import statement names another type than rt. The pipeline's
+ * import map holds a project node for every import it can match in part, so a
+ * library's `com.lib.dto.Task` arrives as the project's own
+ * `com.acme.dto.Task`; the declared package tells the two apart. */
+static bool java_import_names_type(const JavaLSPContext *ctx, const char *spelled,
+                                   const CBMRegisteredType *rt) {
+    if (!spelled || !java_is_project_type(rt) || java_is_path_qn(ctx, rt->namespace_qn)) {
+        return true; /* nothing to compare: the package is not known */
+    }
+    size_t n = strlen(rt->namespace_qn);
+    return strncmp(spelled, rt->namespace_qn, n) == 0 && spelled[n] == '.';
+}
+
+static bool java_package_is_external(JavaLSPContext *ctx, const CBMTypeRegistry *base,
+                                     const char *prefix);
+
+/* A type's simple name (`StateTaskDto`), not a constant, a type variable or a
+ * dotted name. */
+static bool java_is_type_spelling(const char *name) {
+    size_t n = strlen(name);
+    bool lower = false;
+    for (size_t i = 0; i < n; i++) {
+        if (name[i] == '.') {
+            return false;
+        }
+        lower = lower || islower((unsigned char)name[i]);
+    }
+    return n > 2 && isupper((unsigned char)name[0]) && lower;
+}
+
+/* `import com.lib.dto.*;` names no type, but a type the project does not
+ * declare must come from such an import. The library type `name` when exactly
+ * one on-demand import is of a library package: with two of them the file does
+ * not say which. The JDK's packages do not count, their types are seeded.
+ * Cross-file runs only: they know every package of the project. */
+static const char *java_on_demand_library_type(JavaLSPContext *ctx, const char *name) {
+    const CBMTypeRegistry *base = ctx->registry ? ctx->registry->fallback : NULL;
+    if (!base || !java_is_type_spelling(name)) {
+        return NULL;
+    }
+    const char *package = NULL;
+    for (int i = 0; i < ctx->import_count; i++) {
+        const char *target = ctx->import_target_qns[i];
+        if (ctx->import_kinds[i] != CBM_JAVA_IMPORT_ON_DEMAND || !target ||
+            strncmp(target, "java.", strlen("java.")) == 0 ||
+            strncmp(target, "javax.", strlen("javax.")) == 0 ||
+            (package && strcmp(package, target) == 0) ||
+            !java_package_is_external(ctx, base, cbm_arena_sprintf(ctx->arena, "%s.", target))) {
+            continue;
+        }
+        if (package) {
+            return NULL;
+        }
+        package = target;
+    }
+    return package ? cbm_arena_sprintf(ctx->arena, "%s.%s", package, name) : NULL;
+}
+
+/* Whether the file can name the project type t by its simple name: it is in
+ * the file's package or in one the file imports on demand. */
+static bool java_type_is_in_scope(const JavaLSPContext *ctx, const CBMRegisteredType *t) {
+    if (!java_is_project_type(t) || java_is_path_qn(ctx, t->namespace_qn) ||
+        (ctx->package_name && strcmp(ctx->package_name, t->namespace_qn) == 0)) {
+        return true;
+    }
+    for (int i = 0; i < ctx->import_count; i++) {
+        if (ctx->import_kinds[i] == CBM_JAVA_IMPORT_ON_DEMAND && ctx->import_target_qns[i] &&
+            strcmp(ctx->import_target_qns[i], t->namespace_qn) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* The registry QN of an imported project type. Project types are registered
  * under the path-derived QN ("<project>.src.main.java.com.acme.b.B"), but an
  * import reaches the resolver either as Java text ("com.acme.b.B", from the
@@ -580,26 +683,34 @@ const char *java_resolve_type_name(JavaLSPContext *ctx, const char *name) {
 
     /* 2. Single-type imports. The same name can be recorded twice (the
      * pipeline's import map and the AST scan): prefer any entry that maps to
-     * a registered type, else the first entry's text, as before. */
+     * a registered type of the package the import statement names, else the
+     * statement's own text, else the first entry's, as before. */
     {
         int first = -1;
+        const char *spelled = java_import_spelled(ctx, name);
         for (int i = java_import_first(ctx, name); i >= 0; i = java_import_next(ctx, name, i)) {
             if (ctx->import_kinds[i] != CBM_JAVA_IMPORT_TYPE)
                 continue;
             if (first < 0)
                 first = i;
             const char *target = ctx->import_target_qns[i];
-            if (ctx->registry && cbm_registry_lookup_type(ctx->registry, target))
-                return target;
+            const CBMRegisteredType *rt =
+                ctx->registry ? cbm_registry_lookup_type(ctx->registry, target) : NULL;
+            if (rt) {
+                if (java_import_names_type(ctx, spelled, rt))
+                    return target;
+                continue;
+            }
             const char *mapped = java_import_registry_qn(ctx, target, name);
-            if (mapped) {
+            if (mapped && java_import_names_type(ctx, spelled,
+                                                 cbm_registry_lookup_type(ctx->registry, mapped))) {
                 /* memoize: later lookups in this file skip the mapping */
                 ctx->import_target_qns[i] = mapped;
                 return mapped;
             }
         }
         if (first >= 0)
-            return ctx->import_target_qns[first];
+            return spelled ? spelled : ctx->import_target_qns[first];
     }
 
     /* 3. Java package prefix. A type of the own package shadows every
@@ -652,8 +763,10 @@ const char *java_resolve_type_name(JavaLSPContext *ctx, const char *name) {
      * ambiguous name (>1 type) stays unresolved — sound, mirroring the
      * registry's "unique_name" strategy.  Only fires after all qualified
      * lookups miss, so it never overrides a more specific match. */
+    const char *library_qn = java_on_demand_library_type(ctx, name);
     if (ctx->registry && ctx->registry->types) {
         const char *only_qn = NULL;
+        bool in_scope = true;
         int matches = 0;
         /* The registry's own types of this short name: by name once it is indexed
          * (cbm_registry_index_types_into), else every type, as before. */
@@ -667,15 +780,18 @@ const char *java_resolve_type_name(JavaLSPContext *ctx, const char *name) {
             }
             if (strcmp(t->short_name, name) == 0) {
                 only_qn = t->qualified_name;
+                in_scope = java_type_is_in_scope(ctx, t);
                 matches++;
             }
         }
-        if (matches == 1 && only_qn) {
+        /* A type of another package, not imported, cannot be meant when a
+         * library package is imported on demand. */
+        if (matches == 1 && only_qn && (in_scope || !library_qn)) {
             return cbm_arena_strdup(ctx->arena, only_qn);
         }
     }
 
-    return NULL;
+    return library_qn;
 }
 
 /* ── Expression-type evaluation ───────────────────────────────────── */
@@ -1065,12 +1181,6 @@ const CBMRegisteredFunc *java_lookup_method(JavaLSPContext *ctx, const char *cla
         }
     }
     return fallback;
-}
-
-/* A type declared in the project: the cross registrar and the own-file pass
- * stamp namespace_qn on every project type; the JDK seed leaves it NULL. */
-static bool java_is_project_type(const CBMRegisteredType *rt) {
-    return rt && rt->namespace_qn && rt->namespace_qn[0];
 }
 
 /* ── Method-invocation evaluation ─────────────────────────────────── */
@@ -2282,6 +2392,12 @@ static void resolve_method_call(JavaLSPContext *ctx, TSNode call) {
                 java_emit_resolved(ctx, f->qualified_name, "lsp_static_import", 0.92f);
                 return;
             }
+            /* A static import of a library class: no project method is the
+             * target (`any()` from Mockito is not the project's `any`). */
+            if (java_receiver_is_external(ctx, cls)) {
+                java_emit_resolved(ctx, target, "lsp_external", 0.90f);
+                return;
+            }
             /* Couldn't find the method — emit the qualified path anyway so
              * the registry-name resolver can pick it up. */
             java_emit_resolved(ctx, target, "lsp_static_import_text", 0.80f);
@@ -3197,6 +3313,12 @@ static void java_resolve_calls_in_node_inner(JavaLSPContext *ctx, TSNode node) {
                     cf = cbm_registry_lookup_method(ctx->registry, qn, short_name);
                 if (cf) {
                     java_emit_resolved(ctx, cf->qualified_name, "lsp_constructor", 0.95f);
+                } else if (!cbm_registry_lookup_type(ctx->registry, qn) &&
+                           java_receiver_is_external(ctx, qn)) {
+                    /* `new` of a library type, like a call on one: no project
+                     * class of the same short name is its target. The callee is
+                     * the type itself, as for a synthesized constructor. */
+                    java_emit_resolved(ctx, qn, "lsp_external", 0.90f);
                 } else {
                     /* No explicit constructor in the registry, so there is no
                      * `Class.Class` ctor node to point at. Resolve the `new Foo()`

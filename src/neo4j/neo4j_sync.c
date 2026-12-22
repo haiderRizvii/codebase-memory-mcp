@@ -348,6 +348,14 @@ int cbm_neo4j_ensure_schema(cbm_neo4j_t *c) {
         "CREATE INDEX cbm_node_name IF NOT EXISTS FOR (n:CbmNode) ON (n.db, n.gen, n.name)",
         "CREATE INDEX cbm_node_file IF NOT EXISTS FOR (n:CbmNode) ON (n.db, n.gen, n.file_path)",
         "CREATE INDEX cbm_node_label IF NOT EXISTS FOR (n:CbmNode) ON (n.db, n.gen, n.label)",
+        /* Across projects (pass_external_refs.c): a declared full name to its
+         * definitions, and to the nodes of other projects that name it. The
+         * second is a list, which only a fulltext index can look into; the
+         * keyword analyzer keeps each name whole and case-sensitive. */
+        "CREATE INDEX cbm_node_fqn IF NOT EXISTS FOR (n:CbmNode) ON (n.fqn)",
+        "CREATE FULLTEXT INDEX " CBM_NEO4J_EXT_REFS_INDEX " IF NOT EXISTS FOR (n:CbmNode) "
+        "ON EACH [n.ext_calls, n.ext_bases] "
+        "OPTIONS {indexConfig: {`fulltext.analyzer`: 'keyword'}}",
         NULL};
     /* Schema statements cannot share a transaction with each other in every
      * Neo4j version, so send them one per request. */

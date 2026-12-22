@@ -1618,6 +1618,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
 
         if (result->calls.count == 0) {
             cbm_pipeline_record_unresolved_calls(ctx->pipeline, rel, result, NULL);
+            cbm_pipeline_record_external_refs(ctx->pipeline, rel, result);
             if (result_owned) {
                 cbm_free_result(result);
             }
@@ -1670,6 +1671,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         cbm_pipeline_external_import_index_free(&ext_imports);
 
         cbm_pipeline_record_unresolved_calls(ctx->pipeline, rel, result, evidence);
+        cbm_pipeline_record_external_refs(ctx->pipeline, rel, result);
         cbm_free(CBM_MEM_CLASS_RESOLVE, evidence);
         free(module_qn);
         cbm_pipeline_php_vendor_names_free(&php_vendor);

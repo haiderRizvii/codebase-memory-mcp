@@ -2241,6 +2241,25 @@ static void native_fail(cbm_cypher_result_t *out, const char *msg) {
     out->error = n4s_dup(msg ? msg : "Neo4j query failed");
 }
 
+/* The one procedure a native query may CALL: a fulltext index lookup, the only
+ * way to find the nodes whose ext_calls / ext_bases list holds a name. It reads
+ * only, and the server runs the transaction in READ access mode besides. p is
+ * just past CALL. The name must follow as is: no quoting, no comment. */
+static bool native_call_is_fulltext_lookup(const char *p) {
+    static const char proc[] = "db.index.fulltext.queryNodes";
+    while (isspace((unsigned char)*p)) {
+        p++;
+    }
+    if (strncmp(p, proc, sizeof(proc) - 1) != 0) {
+        return false;
+    }
+    p += sizeof(proc) - 1;
+    while (isspace((unsigned char)*p)) {
+        p++;
+    }
+    return *p == '(';
+}
+
 /* query_graph is a read tool: refuse Cypher that could write. Keywords are
  * matched as whole words outside string literals, comments and backticks. */
 static const char *native_write_keyword(const char *q) {
@@ -2294,7 +2313,8 @@ static const char *native_write_keyword(const char *q) {
                     while (k < len && toupper((unsigned char)w[k]) == kw[i][k]) {
                         k++;
                     }
-                    if (k == len) {
+                    if (k == len &&
+                        !(strcmp(kw[i], "CALL") == 0 && native_call_is_fulltext_lookup(p))) {
                         return kw[i];
                     }
                 }

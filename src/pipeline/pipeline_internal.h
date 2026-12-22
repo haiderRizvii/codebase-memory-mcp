@@ -1607,6 +1607,24 @@ int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx);
  * cycles (recursive). Runs on the graph buffer before the dump. */
 void cbm_pipeline_pass_complexity(cbm_pipeline_ctx_t *ctx);
 
+/* Names that join this project's graph to another project's
+ * (pass_external_refs.c): `fqn` on Java types and methods, `ext_calls` and
+ * `ext_bases` for the targets outside this project, which get no edge.
+ * record: thread-safe, once per resolved file; other languages are a no-op.
+ * apply: serial, after the INHERITS / IMPLEMENTS edges exist; returns the
+ * number of nodes written, CBM_NOT_FOUND when a fact was lost (OOM). */
+typedef struct cbm_ext_refs cbm_ext_refs_t;
+cbm_ext_refs_t *cbm_ext_refs_new(void);
+void cbm_ext_refs_free(cbm_ext_refs_t *r);
+void cbm_ext_refs_record(cbm_ext_refs_t *r, const char *project, const char *rel_path,
+                         const CBMFileResult *result);
+int cbm_ext_refs_apply(cbm_ext_refs_t *r, cbm_gbuf_t *gb);
+/* The run's collector, owned by the pipeline (NULL p or OOM: NULL). */
+cbm_ext_refs_t *cbm_pipeline_ext_refs(cbm_pipeline_t *p);
+void cbm_pipeline_record_external_refs(cbm_pipeline_t *p, const char *rel_path,
+                                       const CBMFileResult *result);
+void cbm_pipeline_pass_external_refs(cbm_pipeline_ctx_t *ctx);
+
 /* Pre-dump pass: per-symbol importance score (weighted degree).
  *   importance = sqrt(num_refs) * priv * generic * distinct * test_penalty
  * Stored as a numeric "importance" key inside the node's EXISTING
@@ -1801,8 +1819,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      directories name and HANDLES its Route (extract_nextjs.c). An index
  *      built before has none of these Routes for its unchanged route files,
  *      so it rebuilds once on upgrade.
+ *  14: Java types and methods carry their declared full name (`fqn`) and the
+ *      full names of the calls and parents that leave the project
+ *      (`ext_calls`, `ext_bases`, pass_external_refs.c), and no type inherits
+ *      from an XML element. An index built before has none of these names, so
+ *      no other project can be joined to it; it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 13 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 14 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

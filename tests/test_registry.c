@@ -1556,6 +1556,17 @@ TEST(cross_language_suffix_match_drops_py_vs_js) {
     PASS();
 }
 
+TEST(xml_element_is_no_parent_type) {
+    ASSERT_TRUE(cbm_suppress_xml_base(CBM_LANG_JAVA, "pom.xml"));
+    ASSERT_TRUE(cbm_suppress_xml_base(CBM_LANG_CSHARP, "src/app/App.csproj"));
+    ASSERT_FALSE(cbm_suppress_xml_base(CBM_LANG_JAVA, "src/main/java/com/acme/Base.java"));
+    ASSERT_FALSE(cbm_suppress_xml_base(CBM_LANG_JAVA, "src/main/kotlin/com/acme/Base.kt"));
+    ASSERT_FALSE(cbm_suppress_xml_base(CBM_LANG_XML, "schema/types.xsd"));
+    ASSERT_FALSE(cbm_suppress_xml_base(CBM_LANG_JAVA, ""));
+    ASSERT_FALSE(cbm_suppress_xml_base(CBM_LANG_JAVA, NULL));
+    PASS();
+}
+
 TEST(cross_language_ref_drops_go_vs_c) {
     /* #1928: the USAGE/WRITES/READS analog of #725. Reference edges carry no
      * import-closure evidence, so EVERY registry strategy is a bare-name
@@ -3703,6 +3714,7 @@ SUITE(registry) {
     RUN_TEST(registry_tie_prefers_callable_over_property);
     RUN_TEST(registry_tie_ignores_nesting_depth);
     RUN_TEST(registry_tie_prefers_csharp_implementation_over_ref_stub);
+    RUN_TEST(xml_element_is_no_parent_type);
     RUN_TEST(cross_language_ref_drops_go_vs_c);
     RUN_TEST(go_bare_ref_never_binds_field);
     RUN_TEST(go_bare_init_never_binds_init_namesake);

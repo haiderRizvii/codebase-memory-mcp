@@ -489,10 +489,20 @@ codebase-memory-mcp cli index_repository --repo-path /path/to/repo \
 - **Consistency**: each sync writes a new generation, flips `(:CbmProject {name}).gen`, then deletes the old one, so readers never see a half-written graph. There is no fallback: if Neo4j is down, rejects the login, or holds an older generation (a failed sync), graph reads fail with the reason, and an index run that cannot sync to Neo4j fails too, including a plain re-index or the watcher's auto-refresh of a Neo4j-backed project. `index_status` reports `graph_backend.status` as `serving` or `unavailable` with the reason, plus `in_sync` and `last_sync_error`.
 - **Login safety**: an indexed project first uses the login it was last synced with, then `NEO4J_PASSWORD`. After Neo4j rejects a login, the same credentials are not retried for 60 s, because every rejected attempt counts toward Neo4j's lockout, which would then refuse the correct password too.
 - **Renamed databases**: a project's database found under another file name still uses Neo4j. Its marker is also looked up by project name.
-- **Native Cypher**: `query_graph` with `native: true` runs the query in Neo4j itself (read-only; write clauses and `CALL` are refused), with `$project`, `$db` and `$gen` bound:
+- **Native Cypher**: `query_graph` with `native: true` runs the query in Neo4j itself (read-only; write clauses and `CALL` are refused, except the fulltext lookup below), with `$project`, `$db` and `$gen` bound:
   ```cypher
   MATCH (f:Function {db:$db, gen:$gen})-[:CALLS]->(g) RETURN f.name, count(g) AS fan_out ORDER BY fan_out DESC LIMIT 10
   ```
+- **Across projects (Java)**: a call into another repository has no node in the caller's project, so it gets no edge. Its full name is kept instead: `fqn` on every Java type and method (`com.acme.pay.PayClient.send`), `ext_calls` on a method and `ext_bases` on a type for the names outside the project. The index `cbm_ext_refs` finds the nodes of any project that hold a name. Who calls `send` from other repositories:
+
+  ```cypher
+  MATCH (d:CbmNode {db: $db, gen: $gen, name: 'send'}) WHERE d.fqn IS NOT NULL
+  CALL db.index.fulltext.queryNodes('cbm_ext_refs', 'ext_calls:"' + d.fqn + '"') YIELD node AS c
+  MATCH (p:CbmProject {name: c.db, gen: c.gen})
+  RETURN c.project, c.qualified_name, c.file_path, c.start_line
+  ```
+
+  Use `ext_bases` for the classes that extend or implement a type. Both projects must be indexed by this version. Not recorded: calls to the JDK, calls to a method inherited from a parent in another repository, and a type that only one of several library `import x.*;` lines can mean. Two repositories that declare the same full name (a copied class) are both matched.
 - **Model**: nodes are `(:CbmNode:<Label> {db, gen, project, id, label, name, qualified_name, file_path, start_line, end_line, properties_json, prop_keys, ...top-level scalar properties})`, and edges are `[:<TYPE> {id, type, properties_json, prop_keys, ...}]`. `prop_keys` lists every top-level property key, for `get_graph_schema`. `(:CbmProject).sync_format` versions this layout; a graph uploaded in an older layout is re-uploaded on the next index run.
 - **Turning it off**: `--graph-db sqlite` returns the project to local-only reads and leaves the Neo4j data in place. `delete_project` removes the project's graph from Neo4j as well.
 

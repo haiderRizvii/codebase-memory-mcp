@@ -574,6 +574,13 @@ bool cbm_suppress_cross_language_suffix_match(CBMLanguage caller_lang, const cha
  * unit-tested in test_registry.c. */
 bool cbm_suppress_cross_language_ref(CBMLanguage caller_lang, const char *target_file_path);
 
+/* An XML element is a type-like node (`<repository>` in pom.xml), so the
+ * short-name registry can hand it to `extends JpaRepository`'s suffix lookup
+ * or to any library parent of that name. No type inherits from a document
+ * element: drop an INHERITS/IMPLEMENTS bind that crosses into XML. Mirrored in
+ * pass_semantic.c and pass_parallel.c. Pure; unit-tested in test_registry.c. */
+bool cbm_suppress_xml_base(CBMLanguage lang, const char *base_file_path);
+
 /* #1942/#2666: a bare Go or C reference can never denote a struct field —
  * field access is always a selector expression (or, in C, a designator), and
  * the member half of one is recorded as is_member_access. Drops a
