@@ -11531,6 +11531,26 @@ static bool cross_repo_section(cbm_sb_t *sb, const char *key, const cbm_cypher_r
     return true;
 }
 
+/* A short name such as `getId` can mean hundreds of methods; their callers in one
+ * list answer nothing. Name the first ones, so the next call can pick. */
+enum { CROSS_REPO_MAX_TARGETS = 25 };
+
+static char *cross_repo_ambiguous(const char *name, const char *const *targets, int count) {
+    cbm_sb_t sb;
+    cbm_sb_init(&sb);
+    cbm_tree_scalar_str(&sb, "error", "function_name is ambiguous for cross_repo");
+    cbm_tree_scalar_str(&sb, "function_name", name);
+    cbm_tree_scalar_int(&sb, "definitions", count);
+    cbm_tree_scalar_str(&sb, "hint", "Pass one full name, e.g. one of these.");
+    for (int i = 0; i < CROSS_REPO_MAX_TARGETS; i++) {
+        cbm_tree_scalar_str(&sb, "full_name", targets[i]);
+    }
+    char *text = cbm_sb_finish(&sb);
+    char *result = cbm_mcp_text_result(text ? text : "function_name is ambiguous", true);
+    free(text);
+    return result;
+}
+
 /* trace_path with cross_repo: one hop, over the names of every project in the
  * same Neo4j (neo4j_xref.c). */
 static char *trace_cross_repo(cbm_store_t *store, const char *project, const char *name,
@@ -11557,6 +11577,8 @@ static char *trace_cross_repo(cbm_store_t *store, const char *project, const cha
             "(com.x.Type.method) to search every project; it needs no node of its own, "
             "so a generated getter works too.",
             true);
+    } else if (target_count > CROSS_REPO_MAX_TARGETS) {
+        result = cross_repo_ambiguous(name, target_names, target_count);
     }
     bool inbound = strcmp(direction, "outbound") != 0;
     bool outbound = strcmp(direction, "inbound") != 0;
@@ -11588,6 +11610,9 @@ static char *trace_cross_repo(cbm_store_t *store, const char *project, const cha
         }
         if (outbound) {
             ok = cross_repo_section(&sb, "callees", &defs, include_tests, limit) && ok;
+        }
+        if (uses.partial) {
+            cbm_tree_scalar_bool(&sb, "partial", true);
         }
         cbm_tree_scalar_str(&sb, "note",
                             "Calls inside the declaring project are not listed here: trace it "

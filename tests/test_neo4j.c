@@ -1440,7 +1440,20 @@ TEST(neo4j_live_cross_repo_uses) {
     xref_names(&x.callers, got, sizeof(got));
     ASSERT_STR_EQ(got, "direct(com.lib.Base.getId),creates(com.lib.Base),");
     xref_names(&x.subtypes, got, sizeof(got));
-    ASSERT_STR_EQ(got, "Mid(com.lib.Base),Own(com.lib.Base),Leaf(com.mid.Mid),");
+    /* In file order, not in the order the levels were found. */
+    ASSERT_STR_EQ(got, "Mid(com.lib.Base),Leaf(com.mid.Mid),Own(com.lib.Base),");
+    ASSERT_FALSE(x.partial);
+    cbm_neo4j_xref_free(&x);
+
+    /* Several definitions of one short name: each keeps its own callers, also
+     * the one that is a subtype of another. */
+    const char *both[] = {"com.lib.Base.getId", "com.mid.Own.getId", "com.lib.Base"};
+    ASSERT_EQ(cbm_neo4j_xref_uses(db, "uses-lib", both, 3, &x, err, sizeof(err)), 0);
+    xref_names(&x.callers, got, sizeof(got));
+    ASSERT_STR_EQ(got, "direct(com.lib.Base.getId),"
+                       "throughMid(com.mid.Mid.getId),throughLeaf(com.mid.Leaf.getId),"
+                       "overridden(com.mid.Own.getId),creates(com.lib.Base),");
+    ASSERT_EQ(x.subtypes.row_count, 3);
     cbm_neo4j_xref_free(&x);
 
     /* Nobody uses it, and text that is no Java name reaches no query. */
