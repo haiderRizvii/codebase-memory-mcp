@@ -16,6 +16,7 @@
 #include "neo4j/neo4j_http.h"
 #include "neo4j/neo4j_store.h"
 #include "neo4j/neo4j_sync.h"
+#include "neo4j/neo4j_xref.h"
 #include "mcp/mcp.h"
 #include "store/store.h"
 
@@ -579,7 +580,13 @@ TEST(neo4j_native_query_is_read_only) {
         "MATCH (n) /* ' */ DETACH DELETE n /* ' */",
         /* a backslash inside a backtick identifier is not an escape */
         "MATCH (n) WITH n AS `a\\` DETACH DELETE n RETURN `x`",
-        "INSERT (:A)", "USE other MATCH (n) RETURN n"};
+        "INSERT (:A)", "USE other MATCH (n) RETURN n",
+        /* only the fulltext lookup may be called, by exactly that name */
+        "CALL db.index.fulltext.queryNodesX('i', 'x') YIELD node RETURN node",
+        "CALL db.index.fulltext.drop('i')", "CALL { MATCH (n) RETURN n } RETURN n",
+        "CALL /* db.index.fulltext.queryNodes( */ db.clearQueryCaches()",
+        "CALL db.index.fulltext.queryNodes('i', 'x') YIELD node SET node.x = 1",
+        "CALL db.index.fulltext.queryNodes('i', 'x') YIELD node CALL db.clearQueryCaches()"};
     for (size_t i = 0; i < sizeof(writes) / sizeof(writes[0]); i++) {
         cbm_cypher_result_t r;
         ASSERT_EQ(cbm_neo4j_native_query("/nonexistent/x.db", "p", writes[i], 0, &r), -1);
@@ -592,6 +599,15 @@ TEST(neo4j_native_query_is_read_only) {
     cbm_cypher_result_t r;
     ASSERT_EQ(cbm_neo4j_native_query("/nonexistent/x.db", "p",
                                      "MATCH (n {name:'CREATE'}) // DELETE\nRETURN n.`set`", 0, &r),
+              -1);
+    ASSERT_NOT_NULL(r.error);
+    ASSERT_NULL(strstr(r.error, "read-only"));
+    cbm_cypher_result_free(&r);
+    /* The lookup across projects passes the guard. */
+    ASSERT_EQ(cbm_neo4j_native_query("/nonexistent/x.db", "p",
+                                     "CALL db.index.fulltext.queryNodes ('cbm_ext_refs', 'x') "
+                                     "YIELD node RETURN node",
+                                     0, &r),
               -1);
     ASSERT_NOT_NULL(r.error);
     ASSERT_NULL(strstr(r.error, "read-only"));
@@ -1208,6 +1224,262 @@ TEST(neo4j_live_sync_and_read) {
     cbm_neo4j_close(conn);
     cbm_neo4j_config_wipe(&cfg);
     th_rmtree(dir);
+    PASS();
+}
+
+/* A node of one project found from another by its full name, before and after
+ * a re-sync of either: the names live on the nodes, no edge joins the two. */
+static int xref_node(const char *db, const char *project, const char *dir, const char *name,
+                     const char *props) {
+    cbm_store_t *s = cbm_store_open_path(db);
+    if (!s) {
+        return -1;
+    }
+    cbm_store_upsert_project(s, project, dir);
+    char qn[128];
+    snprintf(qn, sizeof(qn), "%s.%s", project, name);
+    cbm_node_t n = {.project = project,
+                    .label = "Method",
+                    .name = name,
+                    .qualified_name = qn,
+                    .file_path = "A.java",
+                    .start_line = 1,
+                    .end_line = 2,
+                    .properties_json = props};
+    int rc = cbm_store_upsert_node(s, &n) > 0 ? cbm_store_generation_advance(s) : -1;
+    cbm_store_close(s);
+    return rc;
+}
+
+static int xref_query(const char *db, const char *project, const char *field, const char *name,
+                      char *out, size_t size) {
+    char query[1024];
+    snprintf(query, sizeof(query),
+             "MATCH (d:CbmNode {db: $db, gen: $gen, name: '%s'}) "
+             "CALL db.index.fulltext.queryNodes('" CBM_NEO4J_EXT_REFS_INDEX "', "
+             "'%s:\"' + d.fqn + '\"') YIELD node AS c "
+             "MATCH (p:CbmProject {name: c.db, gen: c.gen}) "
+             "RETURN c.qualified_name AS caller ORDER BY caller",
+             name, field);
+    cbm_cypher_result_t r;
+    int rc = cbm_neo4j_native_query(db, project, query, 0, &r);
+    size_t off = 0;
+    out[0] = '\0';
+    for (int i = 0; rc == 0 && i < r.row_count && off < size; i++) {
+        off += (size_t)snprintf(out + off, size - off, "%s,", r.rows[i][0]);
+    }
+    if (rc != 0) {
+        snprintf(out, size, "%s", r.error ? r.error : "failed");
+    }
+    cbm_cypher_result_free(&r);
+    return rc;
+}
+
+TEST(neo4j_live_external_refs_join_projects) {
+    const char *uri = getenv("CBM_TEST_NEO4J_URI");
+    const char *pw = getenv("CBM_TEST_NEO4J_PASSWORD");
+    ASSERT_TRUE(uri && uri[0]);
+    clear_neo4j_env();
+    char *dir = th_mktempdir("cbm_n4_xref");
+    ASSERT_NOT_NULL(dir);
+    char lib[512];
+    char app[512];
+    snprintf(lib, sizeof(lib), "%s/xref-lib.db", dir);
+    snprintf(app, sizeof(app), "%s/xref-app.db", dir);
+    ASSERT_EQ(xref_node(lib, "xref-lib", dir, "send", "{\"fqn\":\"com.lib.Client.send\"}"),
+              CBM_STORE_OK);
+    ASSERT_EQ(xref_node(app, "xref-app", dir, "pay",
+                        "{\"fqn\":\"com.app.Pay.pay\",\"ext_bases\":[\"com.lib.Base\"],"
+                        "\"ext_calls\":[\"com.lib.Client.send\",\"com.lib.Task.getId\"]}"),
+              CBM_STORE_OK);
+    /* A longer name and another case are other names. */
+    ASSERT_EQ(xref_node(app, "xref-app", dir, "other",
+                        "{\"ext_calls\":[\"com.lib.Client.sendAll\",\"com.lib.client.send\"]}"),
+              CBM_STORE_OK);
+    cbm_neo4j_config_t cfg;
+    char err[512];
+    ASSERT_EQ(cbm_neo4j_config_resolve(uri, NULL, pw, NULL, &cfg, err, sizeof(err)), 0);
+    ASSERT_EQ(cbm_neo4j_after_publish(lib, "xref-lib", &cfg, false, err, sizeof(err)), 0);
+    ASSERT_EQ(cbm_neo4j_after_publish(app, "xref-app", &cfg, false, err, sizeof(err)), 0);
+    char got[1024];
+    (void)xref_query(lib, "xref-lib", "ext_calls", "send", got, sizeof(got));
+    ASSERT_STR_EQ(got, "xref-app.pay,");
+    (void)xref_query(lib, "xref-lib", "ext_bases", "send", got, sizeof(got));
+    ASSERT_STR_EQ(got, "");
+
+    /* The library is uploaded again, whole: the caller is still found. */
+    ASSERT_EQ(xref_node(lib, "xref-lib", dir, "extra", "{}"), CBM_STORE_OK);
+    cbm_setenv("CBM_NEO4J_DELTA_MAX_ROWS", "0", 1);
+    int rc = cbm_neo4j_after_publish(lib, "xref-lib", &cfg, false, err, sizeof(err));
+    cbm_unsetenv("CBM_NEO4J_DELTA_MAX_ROWS");
+    ASSERT_EQ(rc, 0);
+    (void)xref_query(lib, "xref-lib", "ext_calls", "send", got, sizeof(got));
+    ASSERT_STR_EQ(got, "xref-app.pay,");
+
+    /* The caller drops the call: a delta takes the name out of the index. */
+    ASSERT_EQ(xref_node(app, "xref-app", dir, "pay", "{\"fqn\":\"com.app.Pay.pay\"}"),
+              CBM_STORE_OK);
+    ASSERT_EQ(cbm_neo4j_after_publish(app, "xref-app", &cfg, false, err, sizeof(err)), 0);
+    (void)xref_query(lib, "xref-lib", "ext_calls", "send", got, sizeof(got));
+    ASSERT_STR_EQ(got, "");
+
+    cbm_neo4j_t *conn = cbm_neo4j_connect(&cfg, err, sizeof(err));
+    ASSERT_NOT_NULL(conn);
+    ASSERT_EQ(cbm_neo4j_drop_project(conn, "xref-lib", err, sizeof(err)), 0);
+    ASSERT_EQ(cbm_neo4j_drop_project(conn, "xref-app", err, sizeof(err)), 0);
+    cbm_neo4j_close(conn);
+    cbm_neo4j_config_wipe(&cfg);
+    th_rmtree(dir);
+    PASS();
+}
+
+/* The uses of a Java name across projects (neo4j_xref.c, trace_path's
+ * cross_repo). Base is a library's; Mid and Own extend it in a second project
+ * and Leaf extends Mid there; the callers are in a third. */
+typedef struct {
+    const char *label;
+    const char *name;
+    const char *props;
+} xref_def_t;
+
+static int xref_publish(const char *dir, const char *project, const xref_def_t *defs, int count,
+                        const cbm_neo4j_config_t *cfg) {
+    char db[512];
+    char err[512];
+    snprintf(db, sizeof(db), "%s/%s.db", dir, project);
+    cbm_store_t *s = cbm_store_open_path(db);
+    if (!s) {
+        return -1;
+    }
+    cbm_store_upsert_project(s, project, dir);
+    int64_t ids[8] = {0};
+    for (int i = 0; i < count; i++) {
+        char qn[128];
+        snprintf(qn, sizeof(qn), "%s.%s", project, defs[i].name);
+        cbm_node_t n = {.project = project,
+                        .label = defs[i].label,
+                        .name = defs[i].name,
+                        .qualified_name = qn,
+                        .file_path = "src/A.java",
+                        .start_line = i + 1,
+                        .end_line = i + 1,
+                        .properties_json = defs[i].props};
+        ids[i] = cbm_store_upsert_node(s, &n);
+    }
+    /* A Leaf extends the class listed before it. */
+    for (int i = 1; i < count; i++) {
+        if (strcmp(defs[i].name, "Leaf") == 0) {
+            cbm_edge_t e = {.project = project,
+                            .source_id = ids[i],
+                            .target_id = ids[i - 1],
+                            .type = "INHERITS"};
+            cbm_store_insert_edge(s, &e);
+        }
+    }
+    cbm_store_generation_advance(s);
+    cbm_store_close(s);
+    return cbm_neo4j_after_publish(db, project, cfg, false, err, sizeof(err));
+}
+
+/* "name(via),..." of a result. */
+static void xref_names(const cbm_cypher_result_t *r, char *out, size_t size) {
+    size_t off = 0;
+    out[0] = '\0';
+    for (int i = 0; i < r->row_count && off < size; i++) {
+        const char *name = strrchr(r->rows[i][1], '.');
+        off += (size_t)snprintf(out + off, size - off, "%s(%s),", name ? name + 1 : "?",
+                                r->rows[i][4]);
+    }
+}
+
+TEST(neo4j_live_cross_repo_uses) {
+    static const xref_def_t lib[] = {{"Class", "Base", "{\"fqn\":\"com.lib.Base\"}"},
+                                     {"Method", "getId", "{\"fqn\":\"com.lib.Base.getId\"}"}};
+    static const xref_def_t mid[] = {
+        {"Class", "Mid", "{\"fqn\":\"com.mid.Mid\",\"ext_bases\":[\"com.lib.Base\"]}"},
+        {"Class", "Leaf", "{\"fqn\":\"com.mid.Leaf\"}"},
+        {"Class", "Own", "{\"fqn\":\"com.mid.Own\",\"ext_bases\":[\"com.lib.Base\"]}"},
+        {"Method", "getId", "{\"fqn\":\"com.mid.Own.getId\"}"}};
+    static const xref_def_t app[] = {
+        {"Method", "direct", "{\"ext_calls\":[\"com.lib.Base.getId\"]}"},
+        {"Method", "throughMid", "{\"ext_calls\":[\"com.mid.Mid.getId\"]}"},
+        {"Method", "throughLeaf", "{\"ext_calls\":[\"com.mid.Leaf.getId\"]}"},
+        {"Method", "overridden", "{\"ext_calls\":[\"com.mid.Own.getId\"]}"},
+        {"Method", "creates", "{\"ext_calls\":[\"com.lib.Base\",\"com.lib.BaseX.run\"]}"}};
+    const char *uri = getenv("CBM_TEST_NEO4J_URI");
+    const char *pw = getenv("CBM_TEST_NEO4J_PASSWORD");
+    ASSERT_TRUE(uri && uri[0]);
+    clear_neo4j_env();
+    char *dir = th_mktempdir("cbm_n4_uses");
+    ASSERT_NOT_NULL(dir);
+    cbm_neo4j_config_t cfg;
+    char err[512];
+    ASSERT_EQ(cbm_neo4j_config_resolve(uri, NULL, pw, NULL, &cfg, err, sizeof(err)), 0);
+    ASSERT_EQ(xref_publish(dir, "uses-lib", lib, 2, &cfg), 0);
+    ASSERT_EQ(xref_publish(dir, "uses-mid", mid, 4, &cfg), 0);
+    ASSERT_EQ(xref_publish(dir, "uses-app", app, 5, &cfg), 0);
+    char db[512];
+    snprintf(db, sizeof(db), "%s/uses-lib.db", dir);
+
+    /* A method: also through the subtypes that inherit it, not through one that
+     * declares its own. */
+    const char *method = "com.lib.Base.getId";
+    cbm_neo4j_xref_t x;
+    char got[512];
+    ASSERT_EQ(cbm_neo4j_xref_uses(db, "uses-lib", &method, 1, &x, err, sizeof(err)), 0);
+    xref_names(&x.callers, got, sizeof(got));
+    ASSERT_STR_EQ(got, "direct(com.lib.Base.getId),throughMid(com.mid.Mid.getId),"
+                       "throughLeaf(com.mid.Leaf.getId),");
+    ASSERT_EQ(x.subtypes.row_count, 0);
+    cbm_neo4j_xref_free(&x);
+
+    /* A type: who creates it or calls a member, and its subtypes at any depth.
+     * com.lib.BaseX is another type. */
+    const char *type = "com.lib.Base";
+    ASSERT_EQ(cbm_neo4j_xref_uses(db, "uses-lib", &type, 1, &x, err, sizeof(err)), 0);
+    xref_names(&x.callers, got, sizeof(got));
+    ASSERT_STR_EQ(got, "direct(com.lib.Base.getId),creates(com.lib.Base),");
+    xref_names(&x.subtypes, got, sizeof(got));
+    ASSERT_STR_EQ(got, "Mid(com.lib.Base),Own(com.lib.Base),Leaf(com.mid.Mid),");
+    cbm_neo4j_xref_free(&x);
+
+    /* Nobody uses it, and text that is no Java name reaches no query. */
+    const char *none[] = {"com.lib.Nobody.run", "x') MATCH (n) RETURN n //"};
+    ASSERT_EQ(cbm_neo4j_xref_uses(db, "uses-lib", none, 2, &x, err, sizeof(err)), 0);
+    ASSERT_EQ(x.callers.row_count, 0);
+    cbm_neo4j_xref_free(&x);
+
+    const char *defs[] = {"com.mid.Own.getId", "com.lib.Nobody.run"};
+    cbm_cypher_result_t r;
+    ASSERT_EQ(cbm_neo4j_xref_definitions(db, "uses-lib", defs, 2, &r, err, sizeof(err)), 0);
+    xref_names(&r, got, sizeof(got));
+    ASSERT_STR_EQ(got, "getId(com.mid.Own.getId),");
+    cbm_cypher_result_free(&r);
+
+    cbm_neo4j_t *conn = cbm_neo4j_connect(&cfg, err, sizeof(err));
+    ASSERT_NOT_NULL(conn);
+    static const char *const projects[] = {"uses-lib", "uses-mid", "uses-app"};
+    for (int i = 0; i < 3; i++) {
+        ASSERT_EQ(cbm_neo4j_drop_project(conn, projects[i], err, sizeof(err)), 0);
+    }
+    cbm_neo4j_close(conn);
+    cbm_neo4j_config_wipe(&cfg);
+    th_rmtree(dir);
+    PASS();
+}
+
+TEST(neo4j_xref_full_names) {
+    static const char *const good[] = {"com.acme.Order", "com.acme.Order.getId",
+                                       "a.b_c.Order$Line.x1"};
+    static const char *const bad[] = {"", "Order", "order", "com.acme.pay", "Order.getId",
+                                      "com.acme.Order'", "com.acme.Order x", "com.acme.Order\"]"};
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        ASSERT_TRUE(cbm_neo4j_xref_is_full_name(good[i]));
+    }
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        ASSERT_FALSE(cbm_neo4j_xref_is_full_name(bad[i]));
+    }
+    ASSERT_FALSE(cbm_neo4j_xref_is_full_name(NULL));
     PASS();
 }
 
@@ -2391,6 +2663,7 @@ TEST(neo4j_live_delta_falls_back_safely) {
 }
 
 SUITE(neo4j) {
+    RUN_TEST(neo4j_xref_full_names);
     RUN_TEST(neo4j_url_defaults);
     RUN_TEST(neo4j_url_port_path_ipv6);
     RUN_TEST(neo4j_url_rejects_bolt_and_garbage);
@@ -2418,6 +2691,8 @@ SUITE(neo4j) {
     RUN_TEST(neo4j_sync_stats_summaries);
     if (live_neo4j_configured()) {
         RUN_TEST(neo4j_live_sync_and_read);
+        RUN_TEST(neo4j_live_external_refs_join_projects);
+        RUN_TEST(neo4j_live_cross_repo_uses);
         RUN_TEST(neo4j_live_delta_matches_full);
         RUN_TEST(neo4j_live_delta_falls_back_safely);
         RUN_TEST(neo4j_live_list_files_matches_local);

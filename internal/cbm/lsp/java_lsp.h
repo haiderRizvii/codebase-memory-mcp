@@ -99,6 +99,10 @@ typedef struct {
     int statement_depth;
     int walk_depth; /* java_resolve_calls_in_node self-recursion (AST nesting) */
 
+    /* Walking code outside any method: enclosing_method_qn is the class, and
+     * only the names that leave the project are kept. */
+    bool names_only;
+
     /* Debug mode (CBM_LSP_DEBUG env). */
     bool debug;
 

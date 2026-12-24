@@ -7153,6 +7153,320 @@ static void rank_probe_parallel(const char *tmp, const char *source, const char 
     *other = rank_probe_count(db, project, source, target, other_file);
 }
 
+/* Cross-repository names (pass_external_refs.c): the three properties of the
+ * node with this declared name, as "fqn|ext_bases|ext_calls". */
+static void ext_refs_of(const char *db_path, const char *fqn, char *out, size_t size) {
+    snprintf(out, size, "(no node)");
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db,
+                           "SELECT json_extract(properties, '$.fqn') || '|' || "
+                           "coalesce(json_extract(properties, '$.ext_bases'), '') || '|' || "
+                           "coalesce(json_extract(properties, '$.ext_calls'), '') "
+                           "FROM nodes WHERE json_extract(properties, '$.fqn') = ?1",
+                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, fqn, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            snprintf(out, size, "%s", (const char *)sqlite3_column_text(st, 0));
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+}
+
+static const char EXT_CALLER_PATH[] = "src/main/java/com/acme/pay/PayService.java";
+static const char EXT_CALLER[] = "package com.acme.pay;\n\n"
+                                 "import com.lib.dto.BaseDto;\n"
+                                 "import com.lib.dto.Task;\n"
+                                 "import com.lib.pay.PayClient;\n"
+                                 "import com.lib.receipt.*;\n"
+                                 "import static com.lib.util.Checks.ensure;\n"
+                                 "import java.util.List;\n\n"
+                                 "public class PayService extends BaseDto implements Local {\n"
+                                 "    private PayClient client;\n"
+                                 "    private Own own;\n"
+                                 "    void charge(Task task, List<String> xs) {\n"
+                                 "        ensure(task);\n"
+                                 "        client.send(task.getId());\n"
+                                 "        new Receipt();\n"
+                                 "        own.run();\n"
+                                 "        xs.size();\n"
+                                 "    }\n"
+                                 "    void quiet() {}\n"
+                                 "}\n";
+static const char EXT_WANT_CLASS[] = "com.acme.pay.PayService|[\"com.lib.dto.BaseDto\"]|";
+static const char EXT_WANT_METHOD[] =
+    "com.acme.pay.PayService.charge||[\"com.lib.dto.Task.getId\",\"com.lib.pay.PayClient.send\","
+    "\"com.lib.receipt.Receipt\",\"com.lib.util.Checks.ensure\"]";
+
+/* The project's own Task is another type than the library's: the import names
+ * com.lib. So is its Receipt: PayService imports com.lib.receipt on demand and
+ * not com.acme.print. pom.xml has a <repository> element, which the
+ * short-name lookup once took for the parent of a JpaRepository. */
+static void ext_refs_write_fixture(const char *tmp) {
+    write_temp_file(tmp, EXT_CALLER_PATH, EXT_CALLER);
+    write_temp_file(tmp, "src/main/java/com/acme/pay/Own.java",
+                    "package com.acme.pay;\n\npublic class Own {\n    void run() {}\n}\n");
+    write_temp_file(tmp, "src/main/java/com/acme/pay/Local.java",
+                    "package com.acme.pay;\n\npublic interface Local {}\n");
+    write_temp_file(tmp, "src/main/java/com/acme/dto/Task.java",
+                    "package com.acme.dto;\n\npublic class Task {\n"
+                    "    String getId() { return null; }\n}\n");
+    write_temp_file(tmp, "src/main/java/com/acme/print/Receipt.java",
+                    "package com.acme.print;\n\npublic class Receipt {}\n");
+    write_temp_file(tmp, "src/main/java/com/acme/db/TaskRepo.java",
+                    "package com.acme.db;\n\n"
+                    "import org.springframework.data.jpa.repository.JpaRepository;\n\n"
+                    "public interface TaskRepo extends JpaRepository<Object, Long> {}\n");
+    write_temp_file(tmp, "pom.xml",
+                    "<project>\n  <repositories>\n    <repository>\n      <id>x</id>\n"
+                    "    </repository>\n  </repositories>\n</project>\n");
+}
+
+/* The same names on every route that publishes a Java file: sequential and
+ * parallel full runs and closure repair, where a small closure once had no
+ * registry to tell a library type by. An edit that removes a call removes its
+ * name. */
+TEST(pipeline_java_external_refs_full_and_incremental) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ext_refs_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    ext_refs_write_fixture(tmp);
+    char db[512];
+    snprintf(db, sizeof(db), "%s/ext.db", tmp);
+    enum { RUNS = 3 };
+    char cls[RUNS][512];
+    char method[RUNS][512];
+    char quiet[RUNS][512];
+    int xml_parents[RUNS];
+    int own_task[RUNS];
+    cbm_incremental_route_t route[RUNS];
+    for (int run = 0; run < RUNS; run++) {
+        if (run > 0) {
+            char edited[2048];
+            snprintf(edited, sizeof(edited), "%s// edit %d\n", EXT_CALLER, run);
+            if (run == 2) { /* the static call goes away */
+                char *call = strstr(edited, "        ensure(task);\n");
+                ASSERT_NOT_NULL(call);
+                size_t n = strlen("        ensure(task);\n");
+                memmove(call, call + n, strlen(call + n) + 1);
+            }
+            write_temp_file(tmp, EXT_CALLER_PATH, edited);
+        }
+        cbm_pipeline_incremental_test_reset_faults();
+        cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(p);
+        ASSERT_EQ(cbm_pipeline_run(p), 0);
+        route[run] = cbm_pipeline_incremental_test_last_route();
+        const char *project = cbm_pipeline_project_name(p);
+        ext_refs_of(db, "com.acme.pay.PayService", cls[run], sizeof(cls[run]));
+        ext_refs_of(db, "com.acme.pay.PayService.charge", method[run], sizeof(method[run]));
+        ext_refs_of(db, "com.acme.pay.PayService.quiet", quiet[run], sizeof(quiet[run]));
+        cbm_store_t *s = cbm_store_open_path(db);
+        ASSERT_NOT_NULL(s);
+        xml_parents[run] =
+            named_edge_to_file_count(s, project, "INHERITS", "TaskRepo", "repository", "pom.xml");
+        own_task[run] = named_edge_count(s, project, "CALLS", "charge", "getId");
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+    }
+
+    /* A parallel run over the original source. */
+    write_temp_file(tmp, EXT_CALLER_PATH, EXT_CALLER);
+    for (int i = 0; i < 55; i++) {
+        char path[64];
+        char body[96];
+        snprintf(path, sizeof(path), "pad/ext_pad_%02d.js", i);
+        snprintf(body, sizeof(body), "function extPad%02d() { return %d; }\n", i, i);
+        write_temp_file(tmp, path, body);
+    }
+    char par_db[512];
+    snprintf(par_db, sizeof(par_db), "%s/ext_parallel.db", tmp);
+    XlangEnvSave save = xlang_env_select(true);
+    cbm_pipeline_t *par = cbm_pipeline_new(tmp, par_db, CBM_MODE_FULL);
+    int par_rc = par ? cbm_pipeline_run(par) : -1;
+    char par_project[256];
+    snprintf(par_project, sizeof(par_project), "%s", par ? cbm_pipeline_project_name(par) : "");
+    cbm_pipeline_free(par);
+    xlang_env_restore(&save);
+    char par_cls[512];
+    char par_method[512];
+    ext_refs_of(par_db, "com.acme.pay.PayService", par_cls, sizeof(par_cls));
+    ext_refs_of(par_db, "com.acme.pay.PayService.charge", par_method, sizeof(par_method));
+    cbm_store_t *ps = cbm_store_open_path(par_db);
+    int par_xml = ps ? named_edge_to_file_count(ps, par_project, "INHERITS", "TaskRepo",
+                                                "repository", "pom.xml")
+                     : -1;
+    cbm_store_close(ps);
+    th_rmtree(tmp);
+
+    ASSERT_EQ(route[1], CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(route[2], CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    for (int run = 0; run < RUNS; run++) {
+        ASSERT_STR_EQ(cls[run], EXT_WANT_CLASS);
+        ASSERT_STR_EQ(quiet[run], "com.acme.pay.PayService.quiet||");
+        ASSERT_EQ(xml_parents[run], 0);
+        ASSERT_EQ(own_task[run], 0); /* the library's Task, not com.acme.dto's */
+    }
+    ASSERT_STR_EQ(method[0], EXT_WANT_METHOD);
+    ASSERT_STR_EQ(method[1], EXT_WANT_METHOD);
+    ASSERT_STR_EQ(method[2], "com.acme.pay.PayService.charge||[\"com.lib.dto.Task.getId\","
+                             "\"com.lib.pay.PayClient.send\",\"com.lib.receipt.Receipt\"]");
+    ASSERT_EQ(par_rc, 0);
+    ASSERT_STR_EQ(par_cls, EXT_WANT_CLASS);
+    ASSERT_STR_EQ(par_method, EXT_WANT_METHOD);
+    ASSERT_EQ(par_xml, 0);
+    PASS();
+}
+
+/* The spellings that name another repository's type without a plain import of
+ * it, or call its method without naming it. */
+static const char EXT_PATTERNS_PATH[] = "src/main/java/com/acme/pay/Patterns.java";
+static const char EXT_PATTERNS[] =
+    "package com.acme.pay;\n\n"
+    "import com.acme.dto.LibOnly;\n"
+    "import com.lib.a.*;\n"
+    "import com.lib.b.*;\n"
+    "import com.lib.dto.Task;\n"
+    "import com.lib.pay.PayClient;\n"
+    "import static com.lib.util.Checks.*;\n"
+    "import java.util.*;\n\n"
+    "public class Patterns extends Middle {\n"
+    "    private final PayClient client = new PayClient();\n"
+    "    private static final String KEY = Keys.load(1);\n"
+    "    private Own own;\n"
+    "    static { com.lib.boot.Loader.init(); }\n"
+    "    void wild(Wide w) { w.open(); Wide.of(); new Wide(); }\n"
+    "    void inline() {\n"
+    "        com.lib.util.Commons.find(1);\n"
+    "        com.lib.util.Outer.Inner.make();\n"
+    "        com.acme.pay.Own.help();\n"
+    "    }\n"
+    "    void inherited() { tabId(); this.brand(); local(); mine(); own.getName(); }\n"
+    "    void reset() { super.reset(); }\n"
+    "    void typed(Middle m, Leaf leaf) { m.brand(); leaf.brand(); }\n"
+    "    void refs(List<Task> ts) {\n"
+    "        ts.forEach(Task::getId);\n"
+    "        ts.forEach(client::send);\n"
+    "        ts.forEach(Own::help);\n"
+    "    }\n"
+    "    void split() { LibOnly.make(); }\n"
+    "    void mine() {}\n"
+    "}\n";
+
+/* {declared name of the node, its ext_calls}. A name two packages could hold
+ * is kept once for each: only one of them exists. */
+static const char *const EXT_PATTERNS_WANT[][2] = {
+    {"com.acme.pay.Patterns",
+     "[\"com.lib.a.Keys.load\",\"com.lib.b.Keys.load\",\"com.lib.boot.Loader.init\","
+     "\"com.lib.pay.PayClient\"]"},
+    {"com.acme.pay.Patterns.wild",
+     "[\"com.lib.a.Wide\",\"com.lib.a.Wide.of\",\"com.lib.a.Wide.open\",\"com.lib.b.Wide\","
+     "\"com.lib.b.Wide.of\",\"com.lib.b.Wide.open\"]"},
+    {"com.acme.pay.Patterns.inline",
+     "[\"com.lib.util.Commons.find\",\"com.lib.util.Outer.Inner.make\"]"},
+    {"com.acme.pay.Patterns.inherited",
+     "[\"com.lib.base.Root.brand\",\"com.lib.base.Root.tabId\",\"com.lib.util.Checks.tabId\"]"},
+    {"com.acme.pay.Patterns.reset", "[\"com.lib.base.Root.reset\"]"},
+    {"com.acme.pay.Patterns.typed", "[\"com.lib.base.Root.brand\"]"},
+    {"com.acme.pay.Patterns.refs", "[\"com.lib.dto.Task.getId\",\"com.lib.pay.PayClient.send\"]"},
+    {"com.acme.pay.Patterns.split", "[\"com.acme.dto.LibOnly.make\"]"},
+    {"com.acme.pay.Patterns.mine", ""},
+    {"com.acme.pay.Kind", "[\"com.lib.dto.Task\",\"com.lib.pay.PayClient.send\"]"},
+};
+enum { EXT_PATTERNS_N = sizeof(EXT_PATTERNS_WANT) / sizeof(EXT_PATTERNS_WANT[0]) };
+
+/* 0 when every node carries the names it should; prints the ones that do not. */
+static int ext_patterns_wrong(const char *db, const char *run) {
+    int wrong = 0;
+    for (int i = 0; i < EXT_PATTERNS_N; i++) {
+        char got[1024];
+        ext_refs_of(db, EXT_PATTERNS_WANT[i][0], got, sizeof(got));
+        const char *calls = strrchr(got, '|');
+        if (!calls || strcmp(calls + 1, EXT_PATTERNS_WANT[i][1]) != 0) {
+            printf("    %s: %s\n      want %s\n", run, got, EXT_PATTERNS_WANT[i][1]);
+            wrong++;
+        }
+    }
+    return wrong;
+}
+
+TEST(pipeline_java_external_refs_patterns) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ext_pat_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, EXT_PATTERNS_PATH, EXT_PATTERNS);
+    write_temp_file(tmp, "src/main/java/com/acme/pay/Middle.java",
+                    "package com.acme.pay;\n\nimport com.lib.base.Root;\n\n"
+                    "public class Middle extends Root {\n    void local() {}\n}\n");
+    write_temp_file(tmp, "src/main/java/com/acme/pay/Leaf.java",
+                    "package com.acme.pay;\n\npublic class Leaf extends Middle {}\n");
+    write_temp_file(tmp, "src/main/java/com/acme/pay/Own.java",
+                    "package com.acme.pay;\n\npublic class Own {\n"
+                    "    static void help(Object o) {}\n}\n");
+    write_temp_file(tmp, "src/main/java/com/acme/pay/Kind.java",
+                    "package com.acme.pay;\n\nimport com.lib.dto.Task;\n"
+                    "import com.lib.pay.PayClient;\n\n"
+                    "public enum Kind {\n"
+                    "    FILE(new Task()) { void run(PayClient c) { c.send(1); } };\n"
+                    "    Kind(Object o) {}\n"
+                    "    abstract void run(PayClient c);\n}\n");
+    /* com.acme.dto is a package of this project and of the library. */
+    write_temp_file(tmp, "src/main/java/com/acme/dto/Task.java",
+                    "package com.acme.dto;\n\npublic class Task {}\n");
+    char db[512];
+    snprintf(db, sizeof(db), "%s/pat.db", tmp);
+    int wrong[3] = {-1, -1, -1};
+    int own_help = -1;
+    int own_middle = -1;
+    for (int run = 0; run < 2; run++) {
+        if (run == 1) { /* closure repair of the one edited file */
+            char edited[4096];
+            snprintf(edited, sizeof(edited), "%s// edit\n", EXT_PATTERNS);
+            write_temp_file(tmp, EXT_PATTERNS_PATH, edited);
+        }
+        cbm_pipeline_incremental_test_reset_faults();
+        cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(p);
+        ASSERT_EQ(cbm_pipeline_run(p), 0);
+        wrong[run] = ext_patterns_wrong(db, run == 0 ? "full" : "incremental");
+        cbm_store_t *s = cbm_store_open_path(db);
+        ASSERT_NOT_NULL(s);
+        own_help = named_edge_count(s, cbm_pipeline_project_name(p), "CALLS", "inline", "help");
+        own_middle =
+            named_edge_count(s, cbm_pipeline_project_name(p), "CALLS", "inherited", "local");
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+    }
+    ASSERT_EQ(cbm_pipeline_incremental_test_last_route(), CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+
+    for (int i = 0; i < 55; i++) {
+        char path[64];
+        char body[96];
+        snprintf(path, sizeof(path), "pad/ext_pad_%02d.js", i);
+        snprintf(body, sizeof(body), "function extPad%02d() { return %d; }\n", i, i);
+        write_temp_file(tmp, path, body);
+    }
+    char par_db[512];
+    snprintf(par_db, sizeof(par_db), "%s/pat_parallel.db", tmp);
+    XlangEnvSave save = xlang_env_select(true);
+    cbm_pipeline_t *par = cbm_pipeline_new(tmp, par_db, CBM_MODE_FULL);
+    int par_rc = par ? cbm_pipeline_run(par) : -1;
+    cbm_pipeline_free(par);
+    xlang_env_restore(&save);
+    wrong[2] = ext_patterns_wrong(par_db, "parallel");
+    th_rmtree(tmp);
+
+    ASSERT_EQ(par_rc, 0);
+    ASSERT_EQ(wrong[0], 0);
+    ASSERT_EQ(wrong[1], 0);
+    ASSERT_EQ(wrong[2], 0);
+    ASSERT_EQ(own_help, 1); /* a full name of the project's own type */
+    ASSERT_EQ(own_middle, 1);
+    PASS();
+}
+
 /* Every definition in a test file ranks as test, not only its callables. The
  * extractor gives a definition the file's test verdict only for functions,
  * methods and the module, so a package-level variable in a _test.go file
@@ -36253,6 +36567,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_registry_ranks_test_file_variable_last_full_and_incremental);
     RUN_TEST(pipeline_registry_ranks_test_file_class_last_full_and_incremental);
     RUN_TEST(pipeline_registry_test_caller_ranks_test_helpers_full_and_incremental);
+    RUN_TEST(pipeline_java_external_refs_full_and_incremental);
+    RUN_TEST(pipeline_java_external_refs_patterns);
     RUN_TEST(pipeline_registry_receiver_gate_full_and_incremental);
     RUN_TEST(pipeline_incremental_changed_target_invalidates_stale_inbound_call_reference);
     RUN_TEST(pipeline_incremental_parallel_registry_nodes_advance_shared_ids);

@@ -4181,7 +4181,7 @@ static void resolve_def_inherits(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             }
         }
         const cbm_gbuf_node_t *bn = cbm_gbuf_find_by_qn(rc->main_gbuf, bqn);
-        if (bn && node->id != bn->id) {
+        if (bn && node->id != bn->id && !cbm_suppress_xml_base(fs->lang, bn->file_path)) {
             /* Same Interface-label split as the sequential semantic pass —
              * hardcoding INHERITS here demoted every explicit `implements`
              * on large (parallel-path) corpora. */
@@ -4407,8 +4407,9 @@ static CBMFileResult *resolve_load_result(resolve_ctx_t *rc, resolve_worker_stat
 
 static void resolve_capture_coverage(const resolve_ctx_t *rc, const char *rel,
                                      const CBMFileResult *result, const CBMCallEvidence *evidence) {
-    cbm_pipeline_record_unresolved_calls(rc->pctx ? rc->pctx->pipeline : NULL, rel, result,
-                                         evidence);
+    cbm_pipeline_t *pipeline = rc->pctx ? rc->pctx->pipeline : NULL;
+    cbm_pipeline_record_unresolved_calls(pipeline, rel, result, evidence);
+    cbm_pipeline_record_external_refs(pipeline, rel, result);
 }
 
 /* A C member access binds only through a field-owner row. The per-file walk

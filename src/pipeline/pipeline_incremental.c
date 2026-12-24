@@ -1923,6 +1923,15 @@ static void legacy_doc_free(legacy_doc_t *d) {
     memset(d, 0, sizeof(*d));
 }
 
+static bool changed_files_have_language(const cbm_file_info_t *files, int count, CBMLanguage lang) {
+    for (int i = 0; i < count; i++) {
+        if (files[i].language == lang) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Run parallel or sequential extract+resolve for changed files. Any failure
  * aborts before persistence: the caller discards this in-memory graph and
  * preserves the old on-disk database and its retryable hashes. */
@@ -2079,6 +2088,15 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                 if (ci > CLOSURE_BUDGET_FLOOR_FILES) {
                     cbm_pxc_build_cross_registries(&closure->arena, all_defs, all_def_count,
                                                    &cross_registries);
+                } else if (changed_files_have_language(changed_files, ci, CBM_LANG_JAVA)) {
+                    /* Except Java's: only the shared registry knows every
+                     * package of the project, so only it can say that a call
+                     * leaves it (lsp_external). Without it a changed file lost
+                     * its ext_calls, and its library calls went back to
+                     * same-named project methods. */
+                    (void)cbm_pxc_build_engine_registry(cbm_pxc_engine_of_lang(CBM_LANG_JAVA),
+                                                        &closure->arena, all_defs, all_def_count,
+                                                        &cross_registries);
                 }
             } else {
                 all_def_count = 0;
@@ -2284,6 +2302,11 @@ static int run_postpasses(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_file
             return rc < 0 ? rc : CBM_NOT_FOUND;
         }
     }
+
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    cbm_pipeline_pass_external_refs(ctx);
+    cbm_log_info("pass.timing", "pass", "incr_external_refs", "elapsed_ms",
+                 itoa_buf((int)elapsed_ms(t)));
 
     /* Importance last, in EVERY mode — same ordering rule as the full path: it
      * reads CALLS/USAGE (re-extraction, above) and TESTS (pass_tests, first in
@@ -3953,6 +3976,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         .build_decl_count = decl_count,
         .stem_marks = &stem_marks,
         .envjoin_base = &envjoin_base,
+        .stored_graph = staging,
     };
     for (int i = 0; i < ci; i++) {
         char *file_qn = cbm_pipeline_fqn_compute(project, changed_files[i].rel_path, "__file__");

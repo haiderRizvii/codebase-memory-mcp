@@ -309,6 +309,9 @@ struct cbm_pipeline {
     atomic_bool unresolved_capture_failed;
     cbm_mutex_t unresolved_mutex; /* one append per file, after parallel resolution */
 
+    /* Names of this run's targets outside the project (pass_external_refs.c). */
+    cbm_ext_refs_t *ext_refs;
+
     /* This run's doc_link_unresolved rows (doc_links.h), handed over by the
      * resolve phase; doc_links_ran stays false until a doc-link phase did. */
     cbm_doc_link_row_t *doc_link_rows;
@@ -687,6 +690,7 @@ static cbm_pipeline_frozen_status_t frozen_allocate_pipeline(
         return CBM_PIPELINE_FROZEN_OOM;
     atomic_init(&p->unresolved_capture_failed, false);
     cbm_mutex_init(&p->unresolved_mutex);
+    p->ext_refs = cbm_ext_refs_new();
     owner->pipeline = p;
     p->frozen = owner;
     p->repo_path = strdup(in->source_root);
@@ -912,6 +916,7 @@ cbm_pipeline_t *cbm_pipeline_new(const char *repo_path, const char *db_path,
     atomic_init(&p->cancelled_storage, 0);
     atomic_init(&p->unresolved_capture_failed, false);
     cbm_mutex_init(&p->unresolved_mutex);
+    p->ext_refs = cbm_ext_refs_new();
     p->cancelled = &p->cancelled_storage;
 
     return p;
@@ -1446,6 +1451,17 @@ void cbm_pipeline_mark_unresolved_capture_failed(cbm_pipeline_t *p) {
         p->unresolved_capture_failed = true;
 }
 
+cbm_ext_refs_t *cbm_pipeline_ext_refs(cbm_pipeline_t *p) {
+    return p ? p->ext_refs : NULL;
+}
+
+void cbm_pipeline_record_external_refs(cbm_pipeline_t *p, const char *rel_path,
+                                       const CBMFileResult *result) {
+    if (p) {
+        cbm_ext_refs_record(p->ext_refs, p->project_name, rel_path, result);
+    }
+}
+
 void cbm_pipeline_get_unresolved_calls(cbm_pipeline_t *p, cbm_coverage_row_t **rows, int *count,
                                        bool *complete) {
     if (rows)
@@ -1559,6 +1575,8 @@ void cbm_pipeline_free(cbm_pipeline_t *p) {
     }
     cbm_free(CBM_MEM_CLASS_RESOLVE, p->unresolved_rows);
     cbm_mutex_destroy(&p->unresolved_mutex);
+    cbm_ext_refs_free(p->ext_refs);
+    p->ext_refs = NULL;
 
     pipeline_reset_doc_links(p);
     cbm_store_doc_candidates_free(p->doc_candidates, p->doc_candidate_count);
@@ -2532,6 +2550,9 @@ static void predump_operator(cbm_pipeline_ctx_t *ctx) {
 static void predump_doclinks(cbm_pipeline_ctx_t *ctx) {
     cbm_pipeline_pass_doclinks(ctx);
 }
+static void predump_external_refs(cbm_pipeline_ctx_t *ctx) {
+    cbm_pipeline_pass_external_refs(ctx);
+}
 static void predump_complexity(cbm_pipeline_ctx_t *ctx) {
     cbm_pipeline_pass_complexity(ctx);
 }
@@ -2813,6 +2834,7 @@ static void run_predump_passes(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx) {
         {predump_ensemble, "ensemble_routing", PREDUMP_EVERY_MODE},
         {predump_sim, "similarity", PREDUMP_SKIP_FAST},
         {predump_sem, "semantic_edges", PREDUMP_FAST_DOC_CANDIDATES},
+        {predump_external_refs, "external_refs", PREDUMP_EVERY_MODE},
         {predump_complexity, "complexity", PREDUMP_EVERY_MODE},
         /* Importance runs LAST: it reads CALLS/USAGE (extraction) and TESTS
          * (pass_tests, which run_post_extraction runs before this loop), so
