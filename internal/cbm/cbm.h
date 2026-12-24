@@ -708,7 +708,19 @@ typedef enum {
      * type of `a`. One row per (caller, field), not per occurrence, and no site
      * span: the join is by enclosing function and member name. */
     CBM_RESOLVED_FIELD_REFERENCE,
+    /* Java: a name for pass_external_refs.c, never an edge. The strategy says
+     * what callee_qn is:
+     *   CBM_JAVA_NAME_EXTERNAL   a full name outside the project, certain or one
+     *                            of the few the source leaves open (at most one
+     *                            of them exists). With a reason, a project type:
+     *                            only if that type has no such method itself.
+     *   CBM_JAVA_NAME_INHERITED  <project type>.<method>, a method the type may
+     *                            inherit from another repository. */
+    CBM_RESOLVED_NAME_ONLY,
 } CBMResolvedKind;
+
+#define CBM_JAVA_NAME_EXTERNAL "lsp_external_name"
+#define CBM_JAVA_NAME_INHERITED "lsp_inherited_name"
 
 // LSP-resolved invocation/reference: high-confidence type-aware resolution.
 typedef struct {

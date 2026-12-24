@@ -9404,6 +9404,20 @@ TEST(tool_trace_path_possible_callees_only_for_dispatching_calls) {
     PASS();
 }
 
+/* cross_repo answers from the Neo4j all projects share: a local graph holds
+ * one project, so it says what is missing instead of an empty answer. */
+TEST(tool_trace_path_cross_repo_needs_neo4j) {
+    cbm_mcp_server_t *srv = ov_fixture();
+    ASSERT_NOT_NULL(srv);
+    char *inner = ov_trace(srv, ",\"cross_repo\":true");
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "needs the Neo4j graph backend"));
+    ASSERT_NULL(strstr(inner, "callers_total"));
+    free(inner);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 /* include_overrides joins the cursor identity only when it is set. Without
  * it the token is the one main minted before the flag existed (the qhash
  * below is main's formula for this request), so default output and cursors
@@ -28943,6 +28957,7 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_path_possible_callees_yield_first_under_budget);
     RUN_TEST(tool_trace_path_possible_callees_only_for_dispatching_calls);
     RUN_TEST(tool_trace_path_include_overrides_keeps_cursor_identity);
+    RUN_TEST(tool_trace_path_cross_repo_needs_neo4j);
     RUN_TEST(tool_trace_pagination_exactly_once);
     RUN_TEST(tool_trace_paging_filters_before_window_and_hashes_effective_args);
     RUN_TEST(tool_trace_budget_never_slices_identifiers);

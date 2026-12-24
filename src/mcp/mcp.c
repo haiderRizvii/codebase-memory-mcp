@@ -74,6 +74,7 @@ enum {
 #include "neo4j/neo4j_client.h"
 #include "neo4j/neo4j_store.h"
 #include "neo4j/neo4j_sync.h"
+#include "neo4j/neo4j_xref.h"
 #include "pipeline/pipeline.h"
 #include "callable_sig.h"       /* cbm_qn_callable_base_len */
 #include "pipeline/doc_links.h" /* cbm_doclink_reason_name: the reasons the layer writes */
@@ -668,7 +669,10 @@ static const tool_def_t TOOLS[] = {
      "\"description\":\"tree chooses smaller complete direct/grouped output; json uses stable "
      "grouped tables.\"},"
      "\"include_evidence\":{\"type\":\"boolean\",\"default\":false,"
-     "\"description\":\"Add resolver class and confidence.\"}},"
+     "\"description\":\"Add resolver class and confidence.\"},"
+     "\"cross_repo\":{\"type\":\"boolean\",\"default\":false,"
+     "\"description\":\"Java, Neo4j: callers, subtypes and callees in ALL projects instead. "
+     "function_name may be a full name (com.x.Type.method).\"}},"
      "\"required\":[\"function_name\",\"project\"]}"},
 
     {"get_code_snippet",
@@ -11420,6 +11424,188 @@ static void trace_recursion_json(yyjson_mut_doc *doc, yyjson_mut_val *root,
     }
 }
 
+/* ── trace_path cross_repo ──────────────────────────────────────── */
+
+/* The full Java names behind function_name: itself, or the `fqn` of the nodes
+ * it finds in the project. out also receives, for the callees, the names those
+ * nodes call outside the project. Both arrays belong to the document. */
+static yyjson_mut_doc *cross_repo_names(cbm_store_t *store, const char *project, const char *name,
+                                        yyjson_mut_val **targets, yyjson_mut_val **callees) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    *targets = yyjson_mut_arr(doc);
+    *callees = yyjson_mut_arr(doc);
+    if (!doc || !*targets || !*callees) {
+        yyjson_mut_doc_free(doc);
+        return NULL;
+    }
+    bool full = cbm_neo4j_xref_is_full_name(name);
+    if (full) {
+        yyjson_mut_arr_add_strcpy(doc, *targets, name);
+    }
+    /* A full name's last segment is the node's name. */
+    const char *last = full ? strrchr(name, '.') + 1 : name;
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    cbm_store_find_nodes_by_name(store, project, last, &nodes, &count);
+    if (count == 0) {
+        cbm_store_free_nodes(nodes, 0);
+        nodes = NULL;
+        cbm_store_find_nodes_by_qn_base(store, project, name, false, &nodes, &count);
+    }
+    for (int i = 0; i < count; i++) {
+        const char *props = nodes[i].properties_json;
+        yyjson_doc *pd = props ? yyjson_read(props, strlen(props), 0) : NULL;
+        yyjson_val *root = yyjson_doc_get_root(pd);
+        const char *fqn = yyjson_get_str(yyjson_obj_get(root, "fqn"));
+        if (fqn && (!full || strcmp(fqn, name) == 0)) {
+            if (!full) {
+                yyjson_mut_arr_add_strcpy(doc, *targets, fqn);
+            }
+            size_t at;
+            size_t max;
+            yyjson_val *callee;
+            yyjson_arr_foreach(yyjson_obj_get(root, "ext_calls"), at, max, callee) {
+                yyjson_mut_arr_add_strcpy(doc, *callees, yyjson_get_str(callee));
+            }
+        }
+        yyjson_doc_free(pd);
+    }
+    cbm_store_free_nodes(nodes, count);
+    return doc;
+}
+
+/* The strings of arr as a C array (borrowed strings; free the array). */
+static const char **cross_repo_strings(yyjson_mut_val *arr, int *count) {
+    size_t n = yyjson_mut_arr_size(arr);
+    const char **out = calloc(n + 1, sizeof(*out));
+    *count = out ? (int)n : 0;
+    size_t i;
+    size_t max;
+    yyjson_mut_val *v;
+    yyjson_mut_arr_foreach(arr, i, max, v) {
+        if (out) {
+            out[i] = yyjson_mut_get_str(v);
+        }
+    }
+    return out;
+}
+
+/* One section: `<key>_total`, `<key>_projects`, then at most limit rows. */
+static bool cross_repo_section(cbm_sb_t *sb, const char *key, const cbm_cypher_result_t *r,
+                               bool include_tests, int limit) {
+    static const char *const cols[] = {"project", "qn", "file", "line", "via"};
+    static const bool strings[] = {true, true, true, false, true};
+    static const bool prefixes[] = {false, true, true, false, false};
+    enum { COLS = 5, COL_FILE = 2 };
+    const char **cells = calloc((size_t)(r->row_count + 1) * COLS, sizeof(*cells));
+    if (!cells) {
+        return false;
+    }
+    int total = 0;
+    int projects = 0;
+    const char *last = NULL;
+    for (int i = 0; i < r->row_count; i++) {
+        const char *const *row = (const char *const *)r->rows[i];
+        if (!include_tests && is_test_file(row[COL_FILE])) {
+            continue;
+        }
+        if (!last || strcmp(last, row[0]) != 0) { /* rows come by project */
+            projects++;
+            last = row[0];
+        }
+        memcpy(&cells[(size_t)total * COLS], row, COLS * sizeof(*cells));
+        total++;
+    }
+    char name[CBM_SZ_64];
+    (void)snprintf(name, sizeof(name), "%s_total", key);
+    cbm_tree_scalar_int(sb, name, total);
+    (void)snprintf(name, sizeof(name), "%s_projects", key);
+    cbm_tree_scalar_int(sb, name, projects);
+    int shown = total < limit ? total : limit;
+    cbm_tree_table_rows_profiled(sb, key, shown, cols, COLS, cells, strings, prefixes);
+    if (shown < total) {
+        (void)snprintf(name, sizeof(name), "%s_truncated", key);
+        cbm_tree_scalar_bool(sb, name, true);
+    }
+    free(cells);
+    return true;
+}
+
+/* trace_path with cross_repo: one hop, over the names of every project in the
+ * same Neo4j (neo4j_xref.c). */
+static char *trace_cross_repo(cbm_store_t *store, const char *project, const char *name,
+                              const char *direction, bool include_tests, int limit) {
+    if (!cbm_store_is_remote(store)) {
+        return cbm_mcp_text_result("cross_repo needs the Neo4j graph backend, and this project "
+                                   "is not answered from Neo4j (see index_status).",
+                                   true);
+    }
+    yyjson_mut_val *targets = NULL;
+    yyjson_mut_val *callees = NULL;
+    yyjson_mut_doc *names = cross_repo_names(store, project, name, &targets, &callees);
+    int target_count = 0;
+    int callee_count = 0;
+    const char **target_names = names ? cross_repo_strings(targets, &target_count) : NULL;
+    const char **callee_names = names ? cross_repo_strings(callees, &callee_count) : NULL;
+    char err[CBM_SZ_512] = "";
+    char *result = NULL;
+    if (!target_names || !callee_names) {
+        result = cbm_mcp_text_result("out of memory", true);
+    } else if (target_count == 0) {
+        result = cbm_mcp_text_result(
+            "No Java type or method of this project has that name. Pass the full name "
+            "(com.x.Type.method) to search every project; it needs no node of its own, "
+            "so a generated getter works too.",
+            true);
+    }
+    bool inbound = strcmp(direction, "outbound") != 0;
+    bool outbound = strcmp(direction, "inbound") != 0;
+    char db_path[CBM_SZ_1K];
+    project_db_path(project, db_path, sizeof(db_path));
+    cbm_neo4j_xref_t uses = {0};
+    cbm_cypher_result_t defs = {0};
+    if (!result &&
+        ((inbound && cbm_neo4j_xref_uses(db_path, project, target_names, target_count, &uses, err,
+                                         sizeof(err)) != 0) ||
+         (outbound && cbm_neo4j_xref_definitions(db_path, project, callee_names, callee_count,
+                                                 &defs, err, sizeof(err)) != 0))) {
+        result = cbm_mcp_text_result(err, true);
+    }
+    if (!result) {
+        cbm_store_note_remote_queries(store, 1);
+        cbm_sb_t sb;
+        cbm_sb_init(&sb);
+        for (int i = 0; i < target_count; i++) {
+            cbm_tree_scalar_str(&sb, "full_name", target_names[i]);
+        }
+        bool ok = true;
+        if (inbound) {
+            ok = cross_repo_section(&sb, "callers", &uses.callers, include_tests, limit);
+            if (uses.subtypes.row_count > 0) {
+                ok =
+                    cross_repo_section(&sb, "subtypes", &uses.subtypes, include_tests, limit) && ok;
+            }
+        }
+        if (outbound) {
+            ok = cross_repo_section(&sb, "callees", &defs, include_tests, limit) && ok;
+        }
+        cbm_tree_scalar_str(&sb, "note",
+                            "Calls inside the declaring project are not listed here: trace it "
+                            "there without cross_repo. Copies of a class in two projects are "
+                            "not told apart.");
+        char *text = cbm_sb_finish(&sb);
+        result = ok && text ? cbm_mcp_text_result(text, false)
+                            : cbm_mcp_text_result("out of memory", true);
+        free(text);
+    }
+    cbm_neo4j_xref_free(&uses);
+    cbm_cypher_result_free(&defs);
+    free(target_names);
+    free(callee_names);
+    yyjson_mut_doc_free(names);
+    return result;
+}
+
 static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
     char *func_name = cbm_mcp_get_string_arg(args, "function_name");
     char *project = get_project_arg(args);
@@ -11553,6 +11739,16 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
         free(mode);
         free(param_name);
         return cbm_mcp_text_result(errbuf, true);
+    }
+    if (cbm_mcp_get_bool_arg(args, "cross_repo")) {
+        char *result =
+            trace_cross_repo(store, project, func_name, direction, include_tests, trace_limit);
+        free(func_name);
+        free(project);
+        free(direction);
+        free(mode);
+        free(param_name);
+        return result;
     }
     if (have_cursor && ((cur.leg == 'o' && strcmp(direction, "inbound") == 0) ||
                         (cur.leg == 'i' && strcmp(direction, "outbound") == 0))) {

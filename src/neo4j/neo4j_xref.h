@@ -1,0 +1,37 @@
+/*
+ * neo4j_xref.h — Who, in any project, uses a Java type or method by its full
+ * name (pass_external_refs.c records those names; the match is made here).
+ */
+#ifndef CBM_NEO4J_XREF_H
+#define CBM_NEO4J_XREF_H
+
+#include "cypher/cypher.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+
+/* True for a full Java name: `com.acme.Type`, `com.acme.Type.member`. Only
+ * letters, digits, '_', '$' and '.', so it can stand in a query as it is. */
+bool cbm_neo4j_xref_is_full_name(const char *name);
+
+/* Rows of every result: project, qualified_name, file_path, start_line, via.
+ * via is the full name the row was found by. It differs from the name asked
+ * for when the use goes through a subtype. */
+typedef struct {
+    cbm_cypher_result_t callers;  /* calls the method; for a type, creates it or
+                                   * calls any member of it */
+    cbm_cypher_result_t subtypes; /* extends / implements the type, at any depth */
+} cbm_neo4j_xref_t;
+
+/* The uses of names[] in every project of the Neo4j that backs db_path. A call
+ * on a subtype that inherits the method counts; one on a subtype that declares
+ * its own does not. Returns 0, or -1 with err. Free with cbm_neo4j_xref_free. */
+int cbm_neo4j_xref_uses(const char *db_path, const char *project, const char *const *names,
+                        int count, cbm_neo4j_xref_t *out, char *err, size_t err_sz);
+void cbm_neo4j_xref_free(cbm_neo4j_xref_t *x);
+
+/* The definitions of names[] in every project, in the same columns. */
+int cbm_neo4j_xref_definitions(const char *db_path, const char *project, const char *const *names,
+                               int count, cbm_cypher_result_t *out, char *err, size_t err_sz);
+
+#endif /* CBM_NEO4J_XREF_H */

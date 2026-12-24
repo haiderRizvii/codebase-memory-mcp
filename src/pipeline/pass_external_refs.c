@@ -8,13 +8,23 @@
  *
  *   fqn        on a Java type or method: its declared full name
  *              (`com.acme.pay.PayService.charge`), from the `package` line
- *   ext_calls  on a Java method: the full names it calls outside this project
+ *   ext_calls  on a Java method: the full names it calls outside this project;
+ *              on a type: those its field initializers, initializer blocks and
+ *              enum constants call
  *   ext_bases  on a Java type: the full names of its parents outside this
  *              project
  *
  * Another project's `fqn` equal to one of these names is the target. The
  * match is made at query time, so no edge ever crosses two projects, and
  * re-indexing one of them cannot leave a stale edge in the other.
+ *
+ * Where the source leaves a name open (two `import x.*`), each candidate is
+ * kept: at most one of them exists, and a name nobody declares matches nothing.
+ * A method inherited from a parent in another repository is recorded under that
+ * parent, `com.lib.Base.getId` for a bare `getId()`; whether the project's own
+ * parents declare it is only known here, on the finished graph. (An incremental
+ * run does it for the files it reads again: those with an edge into a changed
+ * file, so not for a grandchild of a class that changes its parent.)
  *
  * Facts are recorded per file at the unresolved-call hook (the one place every
  * resolve route, parallel, sequential and incremental, reaches with the
@@ -52,10 +62,15 @@ enum {
     ER_GROWTH = 2,
     ER_LOG_BUF = 32,
     ER_ESCAPE_FACTOR = 6, /* worst case: one byte becomes \u00XX */
+    ER_MAX_ANCESTORS = 64,
 };
 
-/* The order is the order of the keys in properties_json. */
-typedef enum { ER_FQN = 0, ER_BASE = 1, ER_CALL = 2, ER_KINDS = 3 } er_kind_t;
+/* The order is the order of the keys in properties_json. ER_INHERITED is no
+ * key: er_expand_inherited turns it into ER_CALL rows. Its value is a project
+ * type, ER_SEP and either the method it may inherit, or the full name to use
+ * when neither it nor its parents in the project have that method. */
+typedef enum { ER_FQN = 0, ER_BASE = 1, ER_CALL = 2, ER_KINDS = 3, ER_INHERITED = 3 } er_kind_t;
+#define ER_SEP '\n'
 
 static const char *const k_er_keys[ER_KINDS] = {"fqn", "ext_bases", "ext_calls"};
 
@@ -245,17 +260,32 @@ static void er_record_bases_of_name(const er_file_t *f, const char *qn, const ch
     }
 }
 
-/* Only `lsp_external` rows: the resolver knew every type of the project and
- * this one is not among them. Its other unresolved rows also come from the
- * per-file run, which knows one file, and mostly name the project's own types
- * (a getter Lombok generates). */
+/* Only `lsp_external` and the name-only rows (cbm.h): the resolver knew every
+ * type of the project and this one is not among them. Its unresolved rows also
+ * come from the per-file run, which knows one file, and mostly name the
+ * project's own types (a getter Lombok generates). */
 static void er_record_calls(const er_file_t *f) {
     const CBMResolvedCallArray *calls = &f->result->resolved_calls;
     for (int i = 0; i < calls->count; i++) {
         const CBMResolvedCall *rc = &calls->items[i];
-        if (rc->caller_qn && cbm_pipeline_java_external_target(CBM_LANG_JAVA, rc) &&
-            !er_is_jdk(rc->callee_qn) && er_is_java_full_name(rc->callee_qn)) {
-            er_add(f, rc->caller_qn, ER_CALL, rc->callee_qn);
+        bool name_only = rc->kind == CBM_RESOLVED_NAME_ONLY;
+        if (!rc->caller_qn || !rc->callee_qn || !rc->strategy) {
+            continue;
+        }
+        if (name_only && strcmp(rc->strategy, CBM_JAVA_NAME_INHERITED) == 0) {
+            const char *dot = strrchr(rc->callee_qn, '.');
+            if (dot) {
+                er_add(f, rc->caller_qn, ER_INHERITED,
+                       cbm_arena_sprintf(&f->out->arena, "%.*s%c%s", (int)(dot - rc->callee_qn),
+                                         rc->callee_qn, ER_SEP, dot + 1));
+            }
+        } else if ((name_only || cbm_pipeline_java_external_target(CBM_LANG_JAVA, rc)) &&
+                   !er_is_jdk(rc->callee_qn) && er_is_java_full_name(rc->callee_qn)) {
+            bool certain = !name_only || !rc->reason;
+            er_add(f, rc->caller_qn, certain ? ER_CALL : ER_INHERITED,
+                   certain ? rc->callee_qn
+                           : cbm_arena_sprintf(&f->out->arena, "%s%c%s", rc->reason, ER_SEP,
+                                               rc->callee_qn));
         }
     }
 }
@@ -490,7 +520,221 @@ static bool er_write_node(cbm_gbuf_node_t *node, const er_row_t *rows, int count
     return ok;
 }
 
-int cbm_ext_refs_apply(cbm_ext_refs_t *r, cbm_gbuf_t *gb) {
+/* ── Inherited methods ──────────────────────────────────────────── */
+
+typedef struct {
+    er_rows_t *all; /* sorted by node, file, kind */
+    const cbm_gbuf_t *gb;
+    cbm_store_t *stored;        /* what gb leaves out of the files not read in this run
+                                 * (NULL: nothing), under the same node ids */
+    const CBMHashTable *fqns;   /* node QN -> fqn, of the files read in this run */
+    const CBMHashTable *groups; /* node QN -> its first row in all, from 1 */
+} er_graph_t;
+
+/* The targets of node's edges of one type, in the arena. */
+static int er_targets(const er_graph_t *g, const cbm_gbuf_node_t *node, const char *type,
+                      const cbm_gbuf_node_t ***out) {
+    const cbm_gbuf_edge_t **edges = NULL;
+    cbm_edge_t *stored = NULL;
+    int count = 0;
+    int stored_count = 0;
+    if (cbm_gbuf_find_edges_by_source_type(g->gb, node->id, type, &edges, &count) != 0) {
+        count = 0;
+    }
+    if (g->stored && cbm_store_find_edges_by_source_type(g->stored, node->id, type, &stored,
+                                                         &stored_count) != CBM_STORE_OK) {
+        stored_count = 0;
+    }
+    *out = cbm_arena_alloc(&g->all->arena, (size_t)(count + stored_count + 1) * sizeof(**out));
+    g->all->failed = g->all->failed || !*out;
+    int n = 0;
+    for (int i = 0; *out && i < count + stored_count; i++) {
+        const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(
+            g->gb, i < count ? edges[i]->target_id : stored[i - count].target_id);
+        if (target) {
+            (*out)[n++] = target;
+        }
+    }
+    cbm_store_free_edges(stored, stored_count);
+    return n;
+}
+
+/* The properties of a node whose file was not read in this run. */
+static const char *er_old_properties(const er_graph_t *g, const cbm_gbuf_node_t *node) {
+    cbm_node_t row = {0};
+    if (!g->stored || cbm_store_find_node_by_id(g->stored, node->id, &row) != CBM_STORE_OK) {
+        return node->properties_json ? node->properties_json : "";
+    }
+    const char *props =
+        cbm_arena_strdup(&g->all->arena, row.properties_json ? row.properties_json : "");
+    cbm_node_free_fields(&row);
+    return props ? props : "";
+}
+
+/* The full name a type declares, "" when it has none. */
+static const char *er_fqn_of(const er_graph_t *g, const cbm_gbuf_node_t *node) {
+    static const char key[] = "\"fqn\":\"";
+    const char *known = cbm_ht_get(g->fqns, node->qualified_name);
+    const char *at = known ? NULL : strstr(er_old_properties(g, node), key);
+    if (at) {
+        at += sizeof(key) - 1;
+        known = cbm_arena_strndup(&g->all->arena, at, strcspn(at, "\""));
+    }
+    return known ? known : "";
+}
+
+/* full is the resolver's name of the type fqn: the same, or without the outer
+ * types, which it leaves out (`com.acme.Builder` for com.acme.Order.Builder). */
+static bool er_names_type(const char *full, const char *fqn) {
+    const char *name = strrchr(full, '.');
+    const char *last = strrchr(fqn, '.');
+    return strcmp(full, fqn) == 0 || (name && last && strcmp(name, last) == 0 &&
+                                      strncmp(full, fqn, (size_t)(name + 1 - full)) == 0);
+}
+
+static int er_add_node(const cbm_gbuf_node_t **set, int count, const cbm_gbuf_node_t *node) {
+    for (int i = 0; i < count; i++) {
+        if (set[i] == node) {
+            return count;
+        }
+    }
+    if (node && count < ER_MAX_ANCESTORS) {
+        set[count++] = node;
+    }
+    return count;
+}
+
+/* The project types `type` (a node QN or a full Java name) stands for. */
+static int er_find_types(const er_graph_t *g, const char *type, const cbm_gbuf_node_t **out) {
+    int count = er_add_node(out, 0, cbm_gbuf_find_by_qn(g->gb, type));
+    const char *name = strrchr(type, '.');
+    const cbm_gbuf_node_t **same = NULL;
+    int same_count = 0;
+    if (count > 0 || !name || cbm_gbuf_find_by_name(g->gb, name + 1, &same, &same_count) != 0) {
+        return count;
+    }
+    for (int i = 0; i < same_count; i++) {
+        if (cbm_label_is_type_like(same[i]->label) && er_names_type(type, er_fqn_of(g, same[i]))) {
+            count = er_add_node(out, count, same[i]);
+        }
+    }
+    return count;
+}
+
+static bool er_declares(const er_graph_t *g, const cbm_gbuf_node_t *type, const char *method) {
+    const cbm_gbuf_node_t **methods = NULL;
+    int count = er_targets(g, type, "DEFINES_METHOD", &methods);
+    for (int i = 0; i < count; i++) {
+        if (methods[i]->name && strcmp(methods[i]->name, method) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int er_add_parents(const er_graph_t *g, const cbm_gbuf_node_t *type,
+                          const cbm_gbuf_node_t **set, int count) {
+    static const char *const kinds[] = {"INHERITS", "IMPLEMENTS"};
+    for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
+        const cbm_gbuf_node_t **parents = NULL;
+        int n = er_targets(g, type, kinds[k], &parents);
+        for (int i = 0; i < n; i++) {
+            count = er_add_node(set, count, parents[i]);
+        }
+    }
+    return count;
+}
+
+static void er_add_call(const er_graph_t *g, const char *qn, const char *file, const char *type,
+                        const char *method) {
+    er_rows_push(g->all,
+                 (er_row_t){.qn = qn,
+                            .file = file,
+                            .value = cbm_arena_sprintf(&g->all->arena, "%s.%s", type, method),
+                            .kind = ER_CALL});
+}
+
+/* `<base>.<method>` for each parent of type that is outside the project: from
+ * this run's rows, or from the old node when its file was not read again. */
+static void er_add_base_calls(const er_graph_t *g, const cbm_gbuf_node_t *type, const char *qn,
+                              const char *file, const char *method) {
+    size_t at = (size_t)(uintptr_t)cbm_ht_get(g->groups, type->qualified_name);
+    if (at > 0) {
+        int first = (int)at - 1;
+        int count = 0;
+        while (first + count < g->all->count &&
+               strcmp(g->all->rows[first + count].qn, type->qualified_name) == 0) {
+            count++;
+        }
+        for (int i = 0; i < count; i++) {
+            const er_row_t *row = &g->all->rows[first + i];
+            if (row->kind == ER_BASE &&
+                !er_base_is_resolved(g->gb, type, &g->all->rows[first], count, i, g->fqns)) {
+                er_add_call(g, qn, file, row->value, method);
+            }
+        }
+        return;
+    }
+    static const char key[] = "\"ext_bases\":[";
+    const char *list = strstr(er_old_properties(g, type), key);
+    if (!list) {
+        return;
+    }
+    /* Java names: no quote or bracket inside, nothing to unescape. */
+    for (const char *p = list + sizeof(key) - 1; *p == '"' || *p == ',';) {
+        p += *p == ',' ? 1 : 0;
+        size_t len = *p == '"' ? strcspn(p + 1, "\"") : 0;
+        if (len == 0) {
+            return;
+        }
+        er_add_call(g, qn, file, cbm_arena_strndup(&g->all->arena, p + 1, len), method);
+        p += len + 2;
+    }
+}
+
+/* Turn each ER_INHERITED row into the ER_CALL rows it stands for: none when the
+ * type or one of its parents in the project declares the method. */
+static void er_expand_inherited(const er_graph_t *g) {
+    er_rows_t *all = g->all;
+    int count = all->count;
+    for (int i = 0; i < count && !all->failed; i++) {
+        er_row_t row = all->rows[i]; /* a push may move the rows */
+        const char *sep = row.kind == ER_INHERITED ? strchr(row.value, ER_SEP) : NULL;
+        char *type =
+            sep ? cbm_arena_strndup(&all->arena, row.value, (size_t)(sep - row.value)) : NULL;
+        if (!type) {
+            all->failed = all->failed || sep;
+            continue;
+        }
+        const char *last = strrchr(sep + 1, '.');
+        const char *method = last ? last + 1 : sep + 1;
+        const cbm_gbuf_node_t *types[ER_MAX_ANCESTORS];
+        int n = er_find_types(g, type, types);
+        bool inside = false;
+        for (int t = 0; t < n && !inside; t++) {
+            inside = er_declares(g, types[t], method);
+            n = er_add_parents(g, types[t], types, n);
+        }
+        if (last && !inside) {
+            row.kind = ER_CALL;
+            row.value = sep + 1;
+            er_rows_push(all, row);
+        }
+        for (int t = 0; t < n && !inside && !last; t++) {
+            er_add_base_calls(g, types[t], row.qn, row.file, method);
+        }
+    }
+    int w = 0;
+    for (int i = 0; i < all->count; i++) {
+        if (all->rows[i].kind != ER_INHERITED) {
+            all->rows[w++] = all->rows[i];
+        }
+    }
+    all->count = w;
+    er_rows_sort(all);
+}
+
+int cbm_ext_refs_apply(cbm_ext_refs_t *r, cbm_gbuf_t *gb, cbm_store_t *stored) {
     if (!r || !gb) {
         return 0;
     }
@@ -503,13 +747,23 @@ int cbm_ext_refs_apply(cbm_ext_refs_t *r, cbm_gbuf_t *gb) {
     }
     er_rows_sort(all);
     CBMHashTable *fqns = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0);
-    er_row_t *keep = cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)all->count * sizeof(*keep));
-    all->failed = !fqns || !keep;
+    CBMHashTable *groups = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0);
+    all->failed = !fqns || !groups;
     for (int i = 0; i < all->count && !all->failed; i++) {
         if (all->rows[i].kind == ER_FQN) {
             (void)cbm_ht_set(fqns, all->rows[i].qn, (void *)all->rows[i].value);
         }
+        if (i == 0 || strcmp(all->rows[i - 1].qn, all->rows[i].qn) != 0) {
+            (void)cbm_ht_set(groups, all->rows[i].qn, (void *)(uintptr_t)(i + 1));
+        }
     }
+    if (!all->failed) {
+        er_expand_inherited(
+            &(er_graph_t){.all = all, .gb = gb, .stored = stored, .fqns = fqns, .groups = groups});
+    }
+    cbm_ht_free(groups);
+    er_row_t *keep = cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)(all->count + 1) * sizeof(*keep));
+    all->failed = all->failed || !keep;
     int written = 0;
     for (int i = 0; i < all->count && !all->failed;) {
         const er_row_t *first = &all->rows[i];
@@ -539,7 +793,8 @@ int cbm_ext_refs_apply(cbm_ext_refs_t *r, cbm_gbuf_t *gb) {
 }
 
 void cbm_pipeline_pass_external_refs(cbm_pipeline_ctx_t *ctx) {
-    int written = cbm_ext_refs_apply(cbm_pipeline_ext_refs(ctx->pipeline), ctx->gbuf);
+    int written =
+        cbm_ext_refs_apply(cbm_pipeline_ext_refs(ctx->pipeline), ctx->gbuf, ctx->stored_graph);
     if (written < 0) {
         cbm_log_warn("pass.external_refs", "status", "incomplete", "reason", "out_of_memory");
         return;

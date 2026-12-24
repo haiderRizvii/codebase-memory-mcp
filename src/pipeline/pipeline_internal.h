@@ -520,6 +520,12 @@ typedef struct {
      * files (pass_envjoin.c). Borrowed; NULL in a full run. */
     const cbm_envjoin_base_t *envjoin_base;
 
+    /* A closure repair: the stored graph without the files read again. Their
+     * nodes are in gbuf; the others are only proxies there (cbm_delta_preseed),
+     * with the ids, but not the edges and properties, they have here. Borrowed;
+     * NULL when gbuf holds the whole graph. */
+    cbm_store_t *stored_graph;
+
     /* Sequential cross-LSP registry arena. The lsp_cross pass builds its
      * shared per-language registries here; resolved_calls entries may BORROW
      * strings owned by these registries, and the later calls pass still
@@ -1611,14 +1617,15 @@ void cbm_pipeline_pass_complexity(cbm_pipeline_ctx_t *ctx);
  * (pass_external_refs.c): `fqn` on Java types and methods, `ext_calls` and
  * `ext_bases` for the targets outside this project, which get no edge.
  * record: thread-safe, once per resolved file; other languages are a no-op.
- * apply: serial, after the INHERITS / IMPLEMENTS edges exist; returns the
- * number of nodes written, CBM_NOT_FOUND when a fact was lost (OOM). */
+ * apply: serial, after the INHERITS / IMPLEMENTS edges exist; stored is
+ * ctx->stored_graph. Returns the number of nodes written, CBM_NOT_FOUND when a
+ * fact was lost (OOM). */
 typedef struct cbm_ext_refs cbm_ext_refs_t;
 cbm_ext_refs_t *cbm_ext_refs_new(void);
 void cbm_ext_refs_free(cbm_ext_refs_t *r);
 void cbm_ext_refs_record(cbm_ext_refs_t *r, const char *project, const char *rel_path,
                          const CBMFileResult *result);
-int cbm_ext_refs_apply(cbm_ext_refs_t *r, cbm_gbuf_t *gb);
+int cbm_ext_refs_apply(cbm_ext_refs_t *r, cbm_gbuf_t *gb, cbm_store_t *stored);
 /* The run's collector, owned by the pipeline (NULL p or OOM: NULL). */
 cbm_ext_refs_t *cbm_pipeline_ext_refs(cbm_pipeline_t *p);
 void cbm_pipeline_record_external_refs(cbm_pipeline_t *p, const char *rel_path,
@@ -1824,8 +1831,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (`ext_calls`, `ext_bases`, pass_external_refs.c), and no type inherits
  *      from an XML element. An index built before has none of these names, so
  *      no other project can be joined to it; it rebuilds once on upgrade.
+ *  15: `ext_calls` also holds the calls that name no type or leave it open: a
+ *      method inherited from another repository, a full name written inline, a
+ *      type of one of several `import x.*`, a method reference, and the calls
+ *      of field initializers and enum constants (on the type). An index built
+ *      before lacks them, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 14 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 15 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
