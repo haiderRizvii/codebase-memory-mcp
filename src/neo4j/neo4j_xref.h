@@ -14,13 +14,15 @@
  * letters, digits, '_', '$' and '.', so it can stand in a query as it is. */
 bool cbm_neo4j_xref_is_full_name(const char *name);
 
-/* Rows of every result: project, qualified_name, file_path, start_line, via.
+/* Rows of every result, by project, file and line: project, qualified_name,
+ * file_path, start_line, via.
  * via is the full name the row was found by. It differs from the name asked
  * for when the use goes through a subtype. */
 typedef struct {
     cbm_cypher_result_t callers;  /* calls the method; for a type, creates it or
                                    * calls any member of it */
     cbm_cypher_result_t subtypes; /* extends / implements the type, at any depth */
+    bool partial;                 /* a limit was reached: there may be more */
 } cbm_neo4j_xref_t;
 
 /* The uses of names[] in every project of the Neo4j that backs db_path. A call
