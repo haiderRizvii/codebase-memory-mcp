@@ -1256,7 +1256,7 @@ static int xref_query(const char *db, const char *project, const char *field, co
     char query[1024];
     snprintf(query, sizeof(query),
              "MATCH (d:CbmNode {db: $db, gen: $gen, name: '%s'}) "
-             "CALL db.index.fulltext.queryNodes('" CBM_NEO4J_EXT_REFS_INDEX "', "
+             "CALL db.index.fulltext.queryNodes('" CBM_NEO4J_EXT_NAMES_INDEX "', "
              "'%s:\"' + d.fqn + '\"') YIELD node AS c "
              "MATCH (p:CbmProject {name: c.db, gen: c.gen}) "
              "RETURN c.qualified_name AS caller ORDER BY caller",
@@ -1472,6 +1472,113 @@ TEST(neo4j_live_cross_repo_uses) {
     cbm_neo4j_t *conn = cbm_neo4j_connect(&cfg, err, sizeof(err));
     ASSERT_NOT_NULL(conn);
     static const char *const projects[] = {"uses-lib", "uses-mid", "uses-app"};
+    for (int i = 0; i < 3; i++) {
+        ASSERT_EQ(cbm_neo4j_drop_project(conn, projects[i], err, sizeof(err)), 0);
+    }
+    cbm_neo4j_close(conn);
+    cbm_neo4j_config_wipe(&cfg);
+    th_rmtree(dir);
+    PASS();
+}
+
+/* Constants, types that are only named, overrides, and calls on the result of
+ * another repository's method. */
+TEST(neo4j_live_cross_repo_uses_without_a_call) {
+    static const xref_def_t lib[] = {
+        {"Class", "Task", "{\"fqn\":\"com.lib.Task\"}"},
+        {"Method", "run", "{\"fqn\":\"com.lib.Task.run\"}"},
+        {"Method", "getOwner",
+         "{\"fqn\":\"com.lib.Task.getOwner\",\"type_fqn\":[\"com.lib.x.Owner\","
+         "\"com.lib.Owner\"]}"},
+        {"Field", "TAG", "{\"fqn\":\"com.lib.Task.TAG\"}"},
+        {"Class", "Owner", "{\"fqn\":\"com.lib.Owner\",\"ext_bases\":[\"com.far.Person\"]}"},
+        {"Method", "getItems",
+         "{\"fqn\":\"com.lib.Owner.getItems\",\"type_fqn\":[\"[com.lib.Item\"]}"},
+        {"Field", "kind", "{\"fqn\":\"com.lib.Owner.kind\",\"type_fqn\":[\"com.lib.Kind\"]}"},
+        {"Method", "getId", "{\"fqn\":\"com.lib.Item.getId\"}"}};
+    /* The parent of Owner is in a third repository. */
+    static const xref_def_t far[] = {
+        {"Class", "Person", "{\"fqn\":\"com.far.Person\"}"},
+        {"Class", "CODES", "{\"fqn\":\"com.far.Person.CODES\"}"},
+        {"Field", "best", "{\"fqn\":\"com.far.Person.best\",\"type_fqn\":[\"com.lib.Item\"]}"}};
+    static const xref_def_t app[] = {
+        {"Class", "Mid", "{\"fqn\":\"com.app.Mid\",\"ext_bases\":[\"com.lib.Task\"]}"},
+        {"Class", "Leaf", "{\"fqn\":\"com.app.Leaf\"}"},
+        {"Method", "midRun", "{\"fqn\":\"com.app.Mid.run\"}"},
+        {"Method", "leafRun", "{\"fqn\":\"com.app.Leaf.run\"}"},
+        {"Method", "reads",
+         "{\"ext_uses\":[\"com.app.Mid.TAG\",\"com.lib.Task\",\"com.lib.TaskX\"],"
+         "\"ext_calls\":[\"com.far.Person.CODES.find\"],"
+         "\"ext_chains\":[\"OK@com.far.Person#CODES\"]}"},
+        {"Method", "loops",
+         "{\"ext_chains\":[\"getId()@com.app.Mid#getOwner()#getItems()#get()\","
+         "\"getId()@com.lib.Other#getOwner()\",\"OPEN@com.lib.Task#getOwner()#getKind()\"]}"},
+        {"Method", "climbs", "{\"ext_chains\":[\"getId()@com.lib.Owner#getBest()\"]}"}};
+    const char *uri = getenv("CBM_TEST_NEO4J_URI");
+    const char *pw = getenv("CBM_TEST_NEO4J_PASSWORD");
+    ASSERT_TRUE(uri && uri[0]);
+    clear_neo4j_env();
+    char *dir = th_mktempdir("cbm_n4_nocall");
+    ASSERT_NOT_NULL(dir);
+    cbm_neo4j_config_t cfg;
+    char err[512];
+    ASSERT_EQ(cbm_neo4j_config_resolve(uri, NULL, pw, NULL, &cfg, err, sizeof(err)), 0);
+    ASSERT_EQ(xref_publish(dir, "nocall-lib", lib, 8, &cfg), 0);
+    ASSERT_EQ(xref_publish(dir, "nocall-far", far, 3, &cfg), 0);
+    ASSERT_EQ(xref_publish(dir, "nocall-app", app, 7, &cfg), 0);
+    char db[512];
+    snprintf(db, sizeof(db), "%s/nocall-lib.db", dir);
+
+    static const struct {
+        const char *name;
+        const char *callers;
+        const char *uses;
+        const char *overrides;
+    } want[] = {
+        /* An override, and the one below it. */
+        {"com.lib.Task.run", "", "", "midRun(com.app.Mid.run),leafRun(com.app.Leaf.run),"},
+        /* A constant read through the subtype that inherits it. */
+        {"com.lib.Task.TAG", "", "reads(com.app.Mid.TAG),", ""},
+        /* A type that is named; com.lib.TaskX is another one. */
+        {"com.lib.Task", "", "reads(com.lib.Task),", ""},
+        /* Through an inherited getter and a list, and through the field of a
+         * getter that only Lombok writes, in a parent two repositories away. */
+        {"com.lib.Item.getId", "loops(com.lib.Item.getId),climbs(com.lib.Item.getId),", "", ""},
+        /* `case OPEN:` of what a chain leads to. */
+        {"com.lib.Kind.OPEN", "", "loops(com.lib.Kind.OPEN),", ""},
+        /* A nested type spelled like a constant: one of its own, and itself. */
+        {"com.far.Person.CODES.OK", "", "reads(com.far.Person.CODES.OK),", ""},
+        {"com.far.Person.CODES", "reads(com.far.Person.CODES.find),", "", ""},
+        /* The same method name at the end of a chain to another type. */
+        {"com.lib.Else.getId", "", "", ""},
+    };
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        cbm_neo4j_xref_t x;
+        char got[512];
+        ASSERT_EQ(cbm_neo4j_xref_uses(db, "nocall-lib", &want[i].name, 1, &x, err, sizeof(err)), 0);
+        xref_names(&x.callers, got, sizeof(got));
+        ASSERT_STR_EQ(got, want[i].callers);
+        xref_names(&x.uses, got, sizeof(got));
+        ASSERT_STR_EQ(got, want[i].uses);
+        xref_names(&x.overrides, got, sizeof(got));
+        ASSERT_STR_EQ(got, want[i].overrides);
+        ASSERT_FALSE(x.partial);
+        cbm_neo4j_xref_free(&x);
+    }
+
+    /* The other way: the declaration at the end of a chain. */
+    const char *chain[] = {"getId()@com.app.Mid#getOwner()#getItems()#get()",
+                           "getId()@com.lib.Other#getOwner()", "x') RETURN 1 //@a#b"};
+    cbm_cypher_result_t r;
+    char got[512];
+    ASSERT_EQ(cbm_neo4j_xref_definitions(db, "nocall-lib", chain, 3, &r, err, sizeof(err)), 0);
+    xref_names(&r, got, sizeof(got));
+    ASSERT_STR_EQ(got, "getId(com.lib.Item.getId),");
+    cbm_cypher_result_free(&r);
+
+    cbm_neo4j_t *conn = cbm_neo4j_connect(&cfg, err, sizeof(err));
+    ASSERT_NOT_NULL(conn);
+    static const char *const projects[] = {"nocall-lib", "nocall-far", "nocall-app"};
     for (int i = 0; i < 3; i++) {
         ASSERT_EQ(cbm_neo4j_drop_project(conn, projects[i], err, sizeof(err)), 0);
     }
@@ -2706,6 +2813,7 @@ SUITE(neo4j) {
         RUN_TEST(neo4j_live_sync_and_read);
         RUN_TEST(neo4j_live_external_refs_join_projects);
         RUN_TEST(neo4j_live_cross_repo_uses);
+        RUN_TEST(neo4j_live_cross_repo_uses_without_a_call);
         RUN_TEST(neo4j_live_delta_matches_full);
         RUN_TEST(neo4j_live_delta_falls_back_safely);
         RUN_TEST(neo4j_live_list_files_matches_local);

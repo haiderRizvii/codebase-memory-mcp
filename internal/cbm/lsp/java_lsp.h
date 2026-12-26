@@ -37,6 +37,7 @@
 #include "go_lsp.h" /* CBMLSPDef, CBMResolvedCallArray reused across languages */
 
 #define JAVA_EXT_MEMO 8
+#define JAVA_USE_MEMO 32
 
 /* Java `use`-style import kinds. Mirrors PHP's enum with Java semantics. */
 enum {
@@ -111,6 +112,16 @@ typedef struct {
     const char *ext_memo_pkg[JAVA_EXT_MEMO];
     bool ext_memo_val[JAVA_EXT_MEMO];
     int ext_memo_next;
+
+    /* The spellings noted as uses of use_memo_owner, a method or class: a type is
+     * named again and again in one body. */
+    const char *use_memo[JAVA_USE_MEMO];
+    const char *use_memo_owner;
+    int use_memo_count;
+
+    /* What the innermost switch looks at: `case FOO:` names a constant of its
+     * type. Null outside a switch. */
+    TSNode switch_subject;
 } JavaLSPContext;
 
 /* ── Initialization / configuration ───────────────────────────────── */

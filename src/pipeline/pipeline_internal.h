@@ -1614,8 +1614,9 @@ int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx);
 void cbm_pipeline_pass_complexity(cbm_pipeline_ctx_t *ctx);
 
 /* Names that join this project's graph to another project's
- * (pass_external_refs.c): `fqn` on Java types and methods, `ext_calls` and
- * `ext_bases` for the targets outside this project, which get no edge.
+ * (pass_external_refs.c): `fqn` on Java types and members, `type_fqn` for the
+ * type a member has, and `ext_calls`, `ext_bases`, `ext_uses` and `ext_chains`
+ * for the targets outside this project, which get no edge.
  * record: thread-safe, once per resolved file; other languages are a no-op.
  * apply: serial, after the INHERITS / IMPLEMENTS edges exist; stored is
  * ctx->stored_graph. Returns the number of nodes written, CBM_NOT_FOUND when a
@@ -1836,8 +1837,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      type of one of several `import x.*`, a method reference, and the calls
  *      of field initializers and enum constants (on the type). An index built
  *      before lacks them, so it rebuilds once on upgrade.
+ *  16: Java fields and enum constants carry `fqn` too, a member the full name of
+ *      its type (`type_fqn`), and methods and types the constants they read and
+ *      the types they only name (`ext_uses`), and the members they reach through
+ *      a value of another repository (`ext_chains`). An index built before lacks
+ *      them, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 15 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 16 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

@@ -7153,19 +7153,17 @@ static void rank_probe_parallel(const char *tmp, const char *source, const char 
     *other = rank_probe_count(db, project, source, target, other_file);
 }
 
-/* Cross-repository names (pass_external_refs.c): the three properties of the
- * node with this declared name, as "fqn|ext_bases|ext_calls". */
-static void ext_refs_of(const char *db_path, const char *fqn, char *out, size_t size) {
+/* Properties of the node with this declared name, as columns selects them. */
+static void ext_props_of(const char *db_path, const char *columns, const char *fqn, char *out,
+                         size_t size) {
     snprintf(out, size, "(no node)");
     sqlite3 *db = NULL;
     sqlite3_stmt *st = NULL;
+    char sql[512];
+    snprintf(sql, sizeof(sql), "SELECT %s FROM nodes WHERE json_extract(properties, '$.fqn') = ?1",
+             columns);
     if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
-        sqlite3_prepare_v2(db,
-                           "SELECT json_extract(properties, '$.fqn') || '|' || "
-                           "coalesce(json_extract(properties, '$.ext_bases'), '') || '|' || "
-                           "coalesce(json_extract(properties, '$.ext_calls'), '') "
-                           "FROM nodes WHERE json_extract(properties, '$.fqn') = ?1",
-                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) {
         sqlite3_bind_text(st, 1, fqn, -1, SQLITE_TRANSIENT);
         if (sqlite3_step(st) == SQLITE_ROW) {
             snprintf(out, size, "%s", (const char *)sqlite3_column_text(st, 0));
@@ -7173,6 +7171,15 @@ static void ext_refs_of(const char *db_path, const char *fqn, char *out, size_t 
     }
     sqlite3_finalize(st);
     sqlite3_close(db);
+}
+
+/* Cross-repository names (pass_external_refs.c), as "fqn|ext_bases|ext_calls". */
+static void ext_refs_of(const char *db_path, const char *fqn, char *out, size_t size) {
+    ext_props_of(db_path,
+                 "json_extract(properties, '$.fqn') || '|' || "
+                 "coalesce(json_extract(properties, '$.ext_bases'), '') || '|' || "
+                 "coalesce(json_extract(properties, '$.ext_calls'), '')",
+                 fqn, out, size);
 }
 
 static const char EXT_CALLER_PATH[] = "src/main/java/com/acme/pay/PayService.java";
@@ -7464,6 +7471,181 @@ TEST(pipeline_java_external_refs_patterns) {
     ASSERT_EQ(wrong[2], 0);
     ASSERT_EQ(own_help, 1); /* a full name of the project's own type */
     ASSERT_EQ(own_middle, 1);
+    PASS();
+}
+
+/* What a file reads or names of another repository without a call, and what it
+ * reaches through a value only that repository has the type of. */
+static const char EXT_USES_PATH[] = "src/main/java/com/acme/job/Job.java";
+static const char EXT_USES[] =
+    "package com.acme.job;\n\n"
+    "import com.lib.Address;\n"
+    "import com.lib.Codes;\n"
+    "import com.lib.Customer;\n"
+    "import com.lib.Failure;\n"
+    "import com.lib.Mark;\n"
+    "import com.lib.Status;\n"
+    "import com.lib.Unused;\n"
+    "import static com.lib.Codes.MAX;\n"
+    "import java.util.List;\n"
+    "import java.util.Map;\n\n"
+    "public class Job extends Parent {\n"
+    "    private Status state;\n"
+    "    private Own own;\n"
+    "    private List<Address> all;\n"
+    "    private Map<String, List<Address>> byName;\n"
+    "    private Address[] many;\n"
+    "    private String text;\n"
+    "    void inherited() {\n"
+    "        owner.getHome();\n"
+    "        getOwner().getHome().getStreet();\n"
+    "        this.owner.home.street.trim();\n"
+    "        System.out.println(TAG + MINE);\n"
+    "    }\n"
+    "    void constants(Customer c) {\n"
+    "        int m = MAX;\n"
+    "        String s = Codes.OK;\n"
+    "        switch (state) { case CLOSED: break; default: }\n"
+    "        switch (c.getStatus()) { case OPEN: break; default: }\n"
+    "        Codes.FIRST.getCode();\n"
+    "    }\n"
+    "    @Mark(Codes.OK) Address types(List<Customer> xs, Own o) throws Failure {\n"
+    "        Object x = (Status) null;\n"
+    "        xs.stream().map(MAX2 -> MAX2).count();\n"
+    "        if (x instanceof Own) { return null; }\n"
+    "        own.size = own.other.size;\n"
+    "        return null;\n"
+    "    }\n"
+    "    void chains(Customer c, Unknown u) {\n"
+    "        Customer.getInstance().getHome();\n"
+    "        c.getOthers()[0].getStreet();\n"
+    "        (c.getHome()).getStreet().trim();\n"
+    "        c.getName().equals(\"x\");\n"
+    "    }\n"
+    "    void parentField() {\n"
+    "        client.send();\n"
+    "        client.last.getStreet();\n"
+    "        client.getHome().getStreet();\n"
+    "        friend.other.size++;\n"
+    "        friend.boss.getHome();\n"
+    "        friend.getBoss().rename();\n"
+    "        own.chief().promote();\n"
+    "    }\n"
+    "    void generic(Action a) { a.getUser().greet(); }\n"
+    "}\n";
+/* {node, type_fqn, ext_uses, ext_chains} */
+static const char *const EXT_USES_WANT[][4] = {
+    {"com.acme.job.Job", "", "[\"com.lib.Address\",\"com.lib.Status\",\"com.lib.Unused\"]", ""},
+    {"com.acme.job.Job.state", "[\"com.lib.Status\"]", "", ""},
+    {"com.acme.job.Job.own", "[\"com.acme.job.Own\"]", "", ""},
+    {"com.acme.job.Job.all", "[\"[com.lib.Address\"]", "", ""},
+    {"com.acme.job.Job.byName", "[\"[com.lib.Address\"]", "", ""},
+    {"com.acme.job.Job.many", "[\"com.lib.Address\"]", "", ""},
+    {"com.acme.job.Job.text", "", "", ""},
+    /* owner, getOwner and TAG are of com.lib.Base, which Parent extends. */
+    {"com.acme.job.Job.inherited", "", "[\"com.lib.Base.TAG\",\"com.lib.Base.owner\"]",
+     "[\"getHome()@com.lib.Base#getOwner()\",\"getHome()@com.lib.Base#owner\","
+     "\"getStreet()@com.lib.Base#getOwner()#getHome()\",\"home@com.lib.Base#owner\","
+     "\"street@com.lib.Base#owner#home\"]"},
+    /* `case OPEN` under a value of unknown type: that type's, or inherited. */
+    {"com.acme.job.Job.constants", "",
+     "[\"com.lib.Base.OPEN\",\"com.lib.Codes.FIRST\",\"com.lib.Codes.MAX\",\"com.lib.Codes.OK\","
+     "\"com.lib.Status.CLOSED\"]",
+     "[\"OPEN@com.lib.Customer#getStatus()\",\"getCode()@com.lib.Codes#FIRST\"]"},
+    {"com.acme.job.Job.types", "[\"com.lib.Address\"]",
+     "[\"com.lib.Address\",\"com.lib.Codes.OK\",\"com.lib.Customer\",\"com.lib.Failure\","
+     "\"com.lib.Mark\",\"com.lib.Status\"]",
+     ""},
+    /* No import names Unknown: this package, in another repository. */
+    {"com.acme.job.Job.chains", "", "[\"com.acme.job.Unknown\"]",
+     "[\"getHome()@com.lib.Customer#getInstance()\",\"getStreet()@com.lib.Customer#getHome()\","
+     "\"getStreet()@com.lib.Customer#getOthers()\"]"},
+    /* client and friend are fields of Parent: a Customer, and an Own of this
+     * project, whose boss is a Customer again. Lombok would write getBoss. */
+    {"com.acme.job.Job.parentField", "", "[\"com.lib.Customer.last\"]",
+     "[\"getStreet()@com.lib.Customer#getHome()\",\"getStreet()@com.lib.Customer#last\"]"},
+    {"com.acme.job.Kind.ONE", "[\"com.acme.job.Kind\"]", "", ""},
+};
+enum { EXT_USES_N = sizeof(EXT_USES_WANT) / sizeof(EXT_USES_WANT[0]) };
+
+static int ext_uses_wrong(const char *db, const char *run) {
+    static const char *const columns[] = {"coalesce(json_extract(properties, '$.type_fqn'), '')",
+                                          "coalesce(json_extract(properties, '$.ext_uses'), '')",
+                                          "coalesce(json_extract(properties, '$.ext_chains'), '')"};
+    int wrong = 0;
+    for (int i = 0; i < EXT_USES_N; i++) {
+        for (int k = 0; k < 3; k++) {
+            char got[1024];
+            ext_props_of(db, columns[k], EXT_USES_WANT[i][0], got, sizeof(got));
+            if (strcmp(got, EXT_USES_WANT[i][k + 1]) != 0) {
+                printf("    %s %s: %s\n      want %s\n", run, EXT_USES_WANT[i][0], got,
+                       EXT_USES_WANT[i][k + 1]);
+                wrong++;
+            }
+        }
+    }
+    return wrong;
+}
+
+TEST(pipeline_java_external_refs_uses) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ext_use_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, EXT_USES_PATH, EXT_USES);
+    write_temp_file(tmp, "src/main/java/com/acme/job/Parent.java",
+                    "package com.acme.job;\n\nimport com.lib.Base;\nimport com.lib.Customer;\n\n"
+                    "public class Parent extends Base {\n"
+                    "    protected Customer client;\n    protected Own friend;\n"
+                    "    static final String MINE = \"m\";\n}\n");
+    write_temp_file(tmp, "src/main/java/com/acme/job/Own.java",
+                    "package com.acme.job;\n\nimport com.lib.Customer;\n\npublic class Own {\n"
+                    "    int size;\n    Own other;\n    Customer boss;\n"
+                    "    Customer chief() { return boss; }\n}\n");
+    write_temp_file(tmp, "src/main/java/com/acme/job/Action.java",
+                    "package com.acme.job;\n\nimport com.lib.Customer;\n\n"
+                    "public class Action<T, U extends Customer> {\n"
+                    "    U user;\n    U getUser() { return user; }\n}\n");
+    /* Card is nested in one of the two: the file does not say which. */
+    write_temp_file(tmp, "src/main/java/com/acme/job/Nested.java",
+                    "package com.acme.job;\n\nimport com.lib.Request.*;\n"
+                    "import com.lib.Response.*;\n\n"
+                    "public class Nested {\n    void pay(Card c) { c.charge(); }\n}\n");
+    write_temp_file(tmp, "src/main/java/com/acme/job/Kind.java",
+                    "package com.acme.job;\n\npublic enum Kind { ONE, TWO }\n");
+    char db[512];
+    snprintf(db, sizeof(db), "%s/uses.db", tmp);
+    char calls[2][256];
+    char generic[2][256];
+    char nested[2][256];
+    int wrong[2] = {-1, -1};
+    for (int run = 0; run < 2; run++) {
+        if (run == 1) { /* closure repair: Parent and Base are not read again */
+            char edited[4096];
+            snprintf(edited, sizeof(edited), "%s// edit\n", EXT_USES);
+            write_temp_file(tmp, EXT_USES_PATH, edited);
+        }
+        cbm_pipeline_incremental_test_reset_faults();
+        cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(p);
+        ASSERT_EQ(cbm_pipeline_run(p), 0);
+        wrong[run] = ext_uses_wrong(db, run == 0 ? "full" : "incremental");
+        ext_refs_of(db, "com.acme.job.Job.parentField", calls[run], sizeof(calls[run]));
+        ext_refs_of(db, "com.acme.job.Job.generic", generic[run], sizeof(generic[run]));
+        ext_refs_of(db, "com.acme.job.Nested.pay", nested[run], sizeof(nested[run]));
+        cbm_pipeline_free(p);
+    }
+    ASSERT_EQ(cbm_pipeline_incremental_test_last_route(), CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong[0], 0);
+    ASSERT_EQ(wrong[1], 0);
+    for (int run = 0; run < 2; run++) {
+        ASSERT_STR_EQ(calls[run], "com.acme.job.Job.parentField||[\"com.lib.Customer.getHome\","
+                                  "\"com.lib.Customer.promote\",\"com.lib.Customer.rename\","
+                                  "\"com.lib.Customer.send\"]");
+        ASSERT_STR_EQ(generic[run], "com.acme.job.Job.generic||[\"com.lib.Customer.greet\"]");
+        ASSERT_STR_EQ(nested[run], "com.acme.job.Nested.pay||[\"com.lib.Request.Card.charge\","
+                                   "\"com.lib.Response.Card.charge\"]");
+    }
     PASS();
 }
 
@@ -36569,6 +36751,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_registry_test_caller_ranks_test_helpers_full_and_incremental);
     RUN_TEST(pipeline_java_external_refs_full_and_incremental);
     RUN_TEST(pipeline_java_external_refs_patterns);
+    RUN_TEST(pipeline_java_external_refs_uses);
     RUN_TEST(pipeline_registry_receiver_gate_full_and_incremental);
     RUN_TEST(pipeline_incremental_changed_target_invalidates_stale_inbound_call_reference);
     RUN_TEST(pipeline_incremental_parallel_registry_nodes_advance_shared_ids);
