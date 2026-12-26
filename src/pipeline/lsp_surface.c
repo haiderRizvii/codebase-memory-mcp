@@ -867,6 +867,11 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
             yyjson_mut_obj_add_str(doc, o, "n", d->name);
             yyjson_mut_obj_add_str(doc, o, "q", d->qualified_name);
             yyjson_mut_obj_add_str(doc, o, "k", d->label);
+            /* A Java file keeps the names it reaches through a field of another
+             * file, by the field's type (pass_external_refs.c). */
+            if (language == CBM_LANG_JAVA && d->return_type) {
+                yyjson_mut_obj_add_str(doc, o, "t", d->return_type);
+            }
             yyjson_mut_arr_add_val(reg, o);
         }
     }

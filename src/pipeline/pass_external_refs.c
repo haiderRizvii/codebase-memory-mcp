@@ -337,14 +337,47 @@ static bool er_is_name_or_member(const char *full, const char *name) {
     return strncmp(full, name, n) == 0 && (full[n] == '\0' || full[n] == '.');
 }
 
-/* `BaseUser` for the U of a member of `class Action<U extends BaseUser>`. */
+/* `BaseUser` for the U of a member of `class Action<U extends BaseUser>`, or of
+ * `<U extends BaseUser> U get()`: the innermost U. */
 static const char *er_bound_of(const er_file_t *f, const char *qn, const char *name, size_t len) {
+    const CBMResolvedCall *best = NULL;
     for (int i = 0; i < f->variable_count; i++) {
         const CBMResolvedCall *v = f->variables[i];
         if (strncmp(v->callee_qn, name, len) == 0 && v->callee_qn[len] == '\0' &&
-            er_is_name_or_member(qn, v->caller_qn)) {
-            return v->reason;
+            er_is_name_or_member(qn, v->caller_qn) &&
+            (!best || strlen(v->caller_qn) > strlen(best->caller_qn))) {
+            best = v;
         }
+    }
+    return best ? best->reason : NULL;
+}
+
+/* `T`, `K2`: how a type variable is spelled. A class `CH` is none. */
+static bool er_is_variable_spelling(const char *name) {
+    size_t n = strlen(name);
+    return n == 1 || (n == 2 && isdigit((unsigned char)name[1]));
+}
+
+/* The type of this file that `name` means inside the class of the member qn: of
+ * two nested types of one name, the nearest. */
+static const CBMDefinition *er_type_in_scope(const er_file_t *f, const char *qn, const char *name) {
+    size_t top = strlen(f->module_qn);
+    size_t n = strlen(name);
+    for (const char *end = strrchr(qn, '.'); end && (size_t)(end - qn) >= top;) {
+        size_t scope = (size_t)(end - qn);
+        for (int i = 0; i < f->result->defs.count; i++) {
+            const CBMDefinition *type = &f->result->defs.items[i];
+            const char *q = type->qualified_name;
+            if (q && type->label && cbm_label_is_type_like(type->label) &&
+                strncmp(q, qn, scope) == 0 && q[scope] == '.' &&
+                strncmp(q + scope + 1, name, n) == 0 && q[scope + 1 + n] == '\0') {
+                return type;
+            }
+        }
+        do {
+            end--;
+        } while (end > qn && *end != '.');
+        end = end > qn ? end : NULL;
     }
     return NULL;
 }
@@ -405,8 +438,7 @@ static void er_record_declared_type(const er_file_t *f, const char *qn, const ch
         text = bound;
         len = strcspn(text, "<[ \t\r\n");
     }
-    /* One or two characters: a type variable without a bound. */
-    if (len <= 2 || er_is_one_of(text, len, lang)) {
+    if (len == 0 || er_is_one_of(text, len, lang)) {
         return;
     }
     text = cbm_arena_strndup(&f->out->arena, text, len);
@@ -414,19 +446,24 @@ static void er_record_declared_type(const er_file_t *f, const char *qn, const ch
         f->out->failed = true;
         return;
     }
-    /* A type of this file, which may be nested, before any import. */
-    for (int i = 0; i < f->result->defs.count; i++) {
-        const CBMDefinition *type = &f->result->defs.items[i];
-        if (type->name && type->qualified_name && type->label &&
-            cbm_label_is_type_like(type->label) && strcmp(type->name, text) == 0) {
-            const char *name = er_declared_name(f, type);
-            if (name) {
-                er_record_type_name(f, qn, ER_TYPE, prefix, name);
-            }
-            return;
+    /* A type of this file before any import. */
+    const CBMDefinition *type = er_type_in_scope(f, qn, text);
+    if (type) {
+        const char *name = er_declared_name(f, type);
+        if (name) {
+            er_record_type_name(f, qn, ER_TYPE, prefix, name);
         }
+        return;
     }
-    er_record_spelled_type(f, qn, ER_TYPE, prefix, text);
+    /* A type variable without a bound, unless it is imported. */
+    bool named = !er_is_variable_spelling(text);
+    for (int i = 0; i < f->result->imports.count && !named; i++) {
+        const char *name = f->result->imports.items[i].local_name;
+        named = name && strcmp(name, text) == 0;
+    }
+    if (named) {
+        er_record_spelled_type(f, qn, ER_TYPE, prefix, text);
+    }
 }
 
 /* The kind of a name-only row; ER_INHERITED + it when the member may be
@@ -479,6 +516,9 @@ static void er_record_names(const er_file_t *f) {
         }
         const char *name = rc->callee_qn;
         bool chain = kind == ER_CHAIN || kind == ER_INHERITED + ER_CHAIN;
+        if (chain && rc->reason) {
+            kind = ER_CHAIN; /* `import static x.T.*`: T has the first step, or nobody asks */
+        }
         const char *sep = chain ? strchr(name, CBM_JAVA_CHAIN_STEP) : strrchr(name, '.');
         if (!sep) {
             continue;
@@ -831,8 +871,11 @@ static const char *er_fqn_of(const er_graph_t *g, const cbm_gbuf_node_t *node) {
 static bool er_names_type(const char *full, const char *fqn) {
     const char *name = strrchr(full, '.');
     const char *last = strrchr(fqn, '.');
-    return strcmp(full, fqn) == 0 || (name && last && strcmp(name, last) == 0 &&
-                                      strncmp(full, fqn, (size_t)(name + 1 - full)) == 0);
+    size_t package = name ? (size_t)(name + 1 - full) : 0;
+    /* Past the common package an outer type must follow, no deeper package. */
+    return strcmp(full, fqn) == 0 ||
+           (name && last && strcmp(name, last) == 0 && strncmp(full, fqn, package) == 0 &&
+            isupper((unsigned char)fqn[package]));
 }
 
 static int er_add_node(const cbm_gbuf_node_t **set, int count, const cbm_gbuf_node_t *node) {
@@ -869,7 +912,9 @@ static const cbm_gbuf_node_t *er_member_of(const er_graph_t *g, const cbm_gbuf_n
                                            const char *name, bool method) {
     if (!method) {
         const char *qn = cbm_arena_sprintf(&g->all->arena, "%s.%s", type->qualified_name, name);
-        return qn ? cbm_gbuf_find_by_qn(g->gb, qn) : NULL;
+        const cbm_gbuf_node_t *node = qn ? cbm_gbuf_find_by_qn(g->gb, qn) : NULL;
+        /* A method may have the name of an inherited field. */
+        return node && node->label && strcmp(node->label, "Method") != 0 ? node : NULL;
     }
     const cbm_gbuf_node_t **methods = NULL;
     int count = er_targets(g, type, "DEFINES_METHOD", &methods);

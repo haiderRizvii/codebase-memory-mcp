@@ -38,6 +38,7 @@
 
 #define JAVA_EXT_MEMO 8
 #define JAVA_USE_MEMO 32
+#define JAVA_MAX_INNER_BASES 8
 
 /* Java `use`-style import kinds. Mirrors PHP's enum with Java semantics. */
 enum {
@@ -122,6 +123,11 @@ typedef struct {
     /* What the innermost switch looks at: `case FOO:` names a constant of its
      * type. Null outside a switch. */
     TSNode switch_subject;
+
+    /* The parents of the anonymous and local classes around the walked node,
+     * innermost last: their members come before those of the enclosing class. */
+    const char *inner_bases[JAVA_MAX_INNER_BASES];
+    int inner_base_count;
 } JavaLSPContext;
 
 /* ── Initialization / configuration ───────────────────────────────── */

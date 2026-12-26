@@ -7649,6 +7649,232 @@ TEST(pipeline_java_external_refs_uses) {
     PASS();
 }
 
+/* The names in forms that are easy to take for something else: a variable of a
+ * pattern or of `T...`, a field of an anonymous class, a nested type with the
+ * name of an imported one; and in places that are walked on their own: a bare
+ * argument, the body of a lambda, the left side of `::`. */
+static const char EXT_SHAPES_PATH[] = "src/main/java/com/acme/app/Shapes.java";
+static const char EXT_SHAPES[] =
+    "package com.acme.app;\n"
+    "\n"
+    "import static com.lib.Codes.KEY;\n"
+    "\n"
+    "import com.lib.Account;\n"
+    "import com.lib.Codes;\n"
+    "import com.lib.Listener;\n"
+    "import com.lib.Status;\n"
+    "import java.util.List;\n"
+    "import java.util.Map;\n"
+    "\n"
+    "public class Shapes extends Parent {\n"
+    "    void pattern(Object o) {\n"
+    "        if (o instanceof Account user) { user.pay(); }\n"
+    "        user.greet();\n"
+    "    }\n"
+    "    void negated(Object o) {\n"
+    "        if (!(o instanceof Account user)) { return; }\n"
+    "        user.pay();\n"
+    "    }\n"
+    "    void unequal(Object o) {\n"
+    "        if (o instanceof Account user && o != null) { return; }\n"
+    "        user.greet();\n"
+    "    }\n"
+    "    <T extends Account> Shapes(T first) { first.pay(); }\n"
+    "    void arrow(Object o) {\n"
+    "        switch (o) { case Account user -> user.pay(); default -> { } }\n"
+    "        user.greet();\n"
+    "    }\n"
+    "    void spread(Object... count) { System.out.println(count); }\n"
+    "    void typed(Account... all) { all[0].pay(); }\n"
+    "    void anonymous() {\n"
+    "        new Thread() { int count; public void run() { count++; } }.start();\n"
+    "    }\n"
+    "    void listens() {\n"
+    "        new Listener() { public void on() { int n = state; getSource().ping(); } };\n"
+    "    }\n"
+    "    void switches(Dto dto) {\n"
+    "        switch (dto.getStatus()) { case OPEN: break; default: }\n"
+    "    }\n"
+    "    void bare(Map<String, String> m) {\n"
+    "        m.computeIfAbsent(KEY, k -> Codes.MIXED);\n"
+    "        m.computeIfAbsent(\"a\", k -> KEY);\n"
+    "    }\n"
+    "    void reference(List<String> l) {\n"
+    "        l.stream().filter(Codes.NAME::equals).count();\n"
+    "        Runnable r = Status.OPEN::name;\n"
+    "    }\n"
+    "    void either(boolean x, Account a, Account b) { (x ? a : b).getHome().street(); }\n"
+    "    void deep(Account a) { a.b().c().d().e().f().g().h(); }\n"
+    "    <T extends Account> T bound(Class<T> c) {\n"
+    "        T made = null;\n"
+    "        made.pay();\n"
+    "        return made;\n"
+    "    }\n"
+    "    CH pair() { return null; }\n"
+    "    class Inner {\n"
+    "        void in() { getAddress().street(); }\n"
+    "    }\n"
+    "}\n";
+/* Consts and Dto have no call. */
+static const char EXT_SHAPES_CONSTS[] = "package com.acme.app;\n"
+                                        "\n"
+                                        "import com.lib.Codes;\n"
+                                        "import com.lib.Order;\n"
+                                        "import com.lib.T;\n"
+                                        "\n"
+                                        "public abstract class Consts<USR extends Order> {\n"
+                                        "    static final String KEY = Codes.KEY;\n"
+                                        "    T tiny;\n"
+                                        "    USR user;\n"
+                                        "    int limit() { return Codes.MAX; }\n"
+                                        "}\n";
+static const char EXT_SHAPES_DTO[] = "package com.acme.app;\n"
+                                     "\n"
+                                     "import com.lib.Status;\n"
+                                     "import com.lib.User;\n"
+                                     "\n"
+                                     "public class Dto {\n"
+                                     "    private Status status;\n"
+                                     "    static class Line {\n"
+                                     "        enum Status { A }\n"
+                                     "        Status own;\n"
+                                     "    }\n"
+                                     "    Status after;\n"
+                                     "    Status getStatus() { return status; }\n"
+                                     "    com.lib.T tiny;\n"
+                                     "    User u;\n"
+                                     "}\n";
+static const char EXT_SHAPES_PARENT[] =
+    "package com.acme.app;\n\nimport com.lib.*;\nimport com.lib.%s;\n\n"
+    "public class Parent extends com.lib.Base {\n    protected %s user;\n}\n";
+
+static const struct {
+    const char *fqn;
+    const char *type;
+    const char *calls;
+    const char *uses;
+    const char *chains;
+} EXT_SHAPES_WANT[] = {
+    {"com.acme.app.Consts", "", "", "[\"com.lib.Codes.KEY\",\"com.lib.Order\",\"com.lib.T\"]", ""},
+    {"com.acme.app.Consts.tiny", "[\"com.lib.T\"]", "", "", ""},
+    {"com.acme.app.Consts.user", "[\"com.lib.Order\"]", "", "", ""},
+    {"com.acme.app.Consts.limit", "", "", "[\"com.lib.Codes.MAX\"]", ""},
+    {"com.acme.app.Dto.Line.own", "[\"com.acme.app.Dto.Line.Status\"]", "", "", ""},
+    {"com.acme.app.Dto.getStatus", "[\"com.lib.Status\"]", "", "", ""},
+    {"com.acme.app.Shapes.negated", "", "[\"com.lib.Account.pay\"]", "", ""},
+    {"com.acme.app.Shapes.Shapes", "", "[\"com.lib.Account.pay\"]", "", ""},
+    {"com.acme.app.Shapes.spread", "", "", "", ""},
+    {"com.acme.app.Shapes.typed", "", "[\"com.lib.Account.pay\"]", "", ""},
+    {"com.acme.app.Shapes.anonymous", "", "", "", ""},
+    {"com.acme.app.Shapes.listens", "",
+     "[\"com.lib.Base.getSource\",\"com.lib.Listener\",\"com.lib.Listener.getSource\"]",
+     "[\"com.lib.Base.state\",\"com.lib.Listener.state\"]",
+     "[\"ping()@com.lib.Base#getSource()\",\"ping()@com.lib.Listener#getSource()\"]"},
+    {"com.acme.app.Shapes.switches", "", "", "[\"com.lib.Base.OPEN\",\"com.lib.Status.OPEN\"]", ""},
+    {"com.acme.app.Shapes.bare", "", "", "[\"com.lib.Codes.KEY\",\"com.lib.Codes.MIXED\"]", ""},
+    {"com.acme.app.Shapes.reference", "", "", "[\"com.lib.Codes.NAME\",\"com.lib.Status.OPEN\"]",
+     "[\"name()@com.lib.Status#OPEN\"]"},
+    {"com.acme.app.Shapes.either", "", "[\"com.lib.Account.getHome\"]", "",
+     "[\"street()@com.lib.Account#getHome()\"]"},
+    {"com.acme.app.Shapes.deep", "", "[\"com.lib.Account.b\"]", "",
+     "[\"c()@com.lib.Account#b()\",\"d()@com.lib.Account#b()#c()\","
+     "\"e()@com.lib.Account#b()#c()#d()\",\"f()@com.lib.Account#b()#c()#d()#e()\","
+     "\"g()@com.lib.Account#b()#c()#d()#e()#f()\","
+     "\"h()@com.lib.Account#b()#c()#d()#e()#f()#g()\"]"},
+    {"com.acme.app.Shapes.bound", "[\"com.lib.Account\"]", "[\"com.lib.Account.pay\"]", "", ""},
+    /* Two letters are a class; one is a type variable. */
+    {"com.acme.app.Shapes.pair", "[\"com.acme.app.CH\"]", "", "", ""},
+    {"com.acme.app.Shapes.Inner.in", "", "[\"com.lib.Base.getAddress\"]", "",
+     "[\"street()@com.lib.Base#getAddress()\"]"},
+};
+
+static int ext_shapes_wrong(const char *db, const char *run, const char *user) {
+    static const char *const columns[] = {"coalesce(json_extract(properties, '$.type_fqn'), '')",
+                                          "coalesce(json_extract(properties, '$.ext_calls'), '')",
+                                          "coalesce(json_extract(properties, '$.ext_uses'), '')",
+                                          "coalesce(json_extract(properties, '$.ext_chains'), '')"};
+    int wrong = 0;
+    char got[1024];
+    for (size_t i = 0; i < sizeof(EXT_SHAPES_WANT) / sizeof(EXT_SHAPES_WANT[0]); i++) {
+        const char *const want[] = {EXT_SHAPES_WANT[i].type, EXT_SHAPES_WANT[i].calls,
+                                    EXT_SHAPES_WANT[i].uses, EXT_SHAPES_WANT[i].chains};
+        for (int k = 0; k < 4; k++) {
+            ext_props_of(db, columns[k], EXT_SHAPES_WANT[i].fqn, got, sizeof(got));
+            if (strcmp(got, want[k]) != 0) {
+                printf("    %s %s: %s\n      want %s\n", run, EXT_SHAPES_WANT[i].fqn, got, want[k]);
+                wrong++;
+            }
+        }
+    }
+    /* After the pattern, `user` is the parent's field again. */
+    static const char *const after[] = {"com.acme.app.Shapes.pattern", "com.acme.app.Shapes.arrow"};
+    char want[128];
+    snprintf(want, sizeof(want), "[\"com.lib.Account.pay\",\"com.lib.%s.greet\"]", user);
+    for (int i = 0; i < 2; i++) {
+        ext_props_of(db, columns[1], after[i], got, sizeof(got));
+        if (strcmp(got, want) != 0) {
+            printf("    %s %s: %s\n      want %s\n", run, after[i], got, want);
+            wrong++;
+        }
+    }
+    /* `!=` negates no pattern: nothing of it is left after the `if`. */
+    snprintf(want, sizeof(want), "[\"com.lib.%s.greet\"]", user);
+    ext_props_of(db, columns[1], "com.acme.app.Shapes.unequal", got, sizeof(got));
+    if (strcmp(got, want) != 0) {
+        printf("    %s unequal: %s\n      want %s\n", run, got, want);
+        wrong++;
+    }
+    return wrong;
+}
+
+TEST(pipeline_java_external_refs_shapes) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ext_shp_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, EXT_SHAPES_PATH, EXT_SHAPES);
+    write_temp_file(tmp, "src/main/java/com/acme/app/Consts.java", EXT_SHAPES_CONSTS);
+    write_temp_file(tmp, "src/main/java/com/acme/app/Dto.java", EXT_SHAPES_DTO);
+    /* Another User, in a package below the one that is imported. */
+    write_temp_file(tmp, "src/main/java/com/lib/web/User.java",
+                    "package com.lib.web;\n\npublic class User {}\n");
+    /* 0: sequential. 1: only the type of Parent's field changed. 2: in parallel,
+     * where a file without a call was once left out. */
+    static const char *const runs[] = {"full", "incremental", "parallel"};
+    static const char *const users[] = {"User", "Vip", "Vip"};
+    int wrong[3] = {-1, -1, -1};
+    for (int run = 0; run < 3; run++) {
+        char parent[512];
+        snprintf(parent, sizeof(parent), EXT_SHAPES_PARENT, users[run], users[run]);
+        write_temp_file(tmp, "src/main/java/com/acme/app/Parent.java", parent);
+        for (int i = 0; run == 2 && i < 55; i++) {
+            char path[64];
+            char body[96];
+            snprintf(path, sizeof(path), "pad/shape_pad_%02d.js", i);
+            snprintf(body, sizeof(body), "function shapePad%02d() { return %d; }\n", i, i);
+            write_temp_file(tmp, path, body);
+        }
+        char db[512];
+        snprintf(db, sizeof(db), "%s/shapes%d.db", tmp, run == 2);
+        XlangEnvSave save = xlang_env_select(run == 2);
+        cbm_pipeline_incremental_test_reset_faults();
+        cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+        int rc = p ? cbm_pipeline_run(p) : -1;
+        cbm_pipeline_free(p);
+        xlang_env_restore(&save);
+        ASSERT_EQ(rc, 0);
+        if (run == 1) {
+            ASSERT_EQ(cbm_pipeline_incremental_test_last_route(),
+                      CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        }
+        wrong[run] = ext_shapes_wrong(db, runs[run], users[run]);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong[0], 0);
+    ASSERT_EQ(wrong[1], 0);
+    ASSERT_EQ(wrong[2], 0);
+    PASS();
+}
+
 /* Every definition in a test file ranks as test, not only its callables. The
  * extractor gives a definition the file's test verdict only for functions,
  * methods and the module, so a package-level variable in a _test.go file
@@ -36752,6 +36978,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_java_external_refs_full_and_incremental);
     RUN_TEST(pipeline_java_external_refs_patterns);
     RUN_TEST(pipeline_java_external_refs_uses);
+    RUN_TEST(pipeline_java_external_refs_shapes);
     RUN_TEST(pipeline_registry_receiver_gate_full_and_incremental);
     RUN_TEST(pipeline_incremental_changed_target_invalidates_stale_inbound_call_reference);
     RUN_TEST(pipeline_incremental_parallel_registry_nodes_advance_shared_ids);

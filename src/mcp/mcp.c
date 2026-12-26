@@ -11426,6 +11426,11 @@ static void trace_recursion_json(yyjson_mut_doc *doc, yyjson_mut_val *root,
 
 /* ── trace_path cross_repo ──────────────────────────────────────── */
 
+static bool cross_repo_is_field(const cbm_node_t *node) {
+    return node->label &&
+           (strcmp(node->label, "Field") == 0 || strcmp(node->label, "Variable") == 0);
+}
+
 /* The full Java names behind function_name: itself, or the `fqn` of the nodes
  * it finds in the project. out also receives, for the callees, the names those
  * nodes call outside the project. Both arrays belong to the document. */
@@ -11452,12 +11457,24 @@ static yyjson_mut_doc *cross_repo_names(cbm_store_t *store, const char *project,
         nodes = NULL;
         cbm_store_find_nodes_by_qn_base(store, project, name, false, &nodes, &count);
     }
+    /* `log` is a field of many classes: when a method or type has the short name
+     * too, that is what is asked for. */
+    bool fields = full;
+    if (!full) {
+        fields = true;
+        for (int i = 0; i < count; i++) {
+            const char *props = nodes[i].properties_json; /* another language has no fqn */
+            bool java = props && strstr(props, "\"fqn\"");
+            fields = fields && (!java || cross_repo_is_field(&nodes[i]));
+        }
+    }
     for (int i = 0; i < count; i++) {
         const char *props = nodes[i].properties_json;
         yyjson_doc *pd = props ? yyjson_read(props, strlen(props), 0) : NULL;
         yyjson_val *root = yyjson_doc_get_root(pd);
         const char *fqn = yyjson_get_str(yyjson_obj_get(root, "fqn"));
-        if (fqn && (!full || strcmp(fqn, name) == 0)) {
+        if (fqn && (!full || strcmp(fqn, name) == 0) &&
+            (fields || !cross_repo_is_field(&nodes[i]))) {
             if (!full) {
                 yyjson_mut_arr_add_strcpy(doc, *targets, fqn);
             }

@@ -1588,6 +1588,93 @@ TEST(neo4j_live_cross_repo_uses_without_a_call) {
     PASS();
 }
 
+/* A field and a method may have one name, and a method overloads: none of them
+ * is taken for the other. */
+TEST(neo4j_live_cross_repo_methods_and_fields) {
+    static const xref_def_t lib[] = {
+        {"Class", "Base", "{\"fqn\":\"com.lib.Base\"}"},
+        {"Method", "id", "{\"fqn\":\"com.lib.Base.id\",\"param_count\":0}"},
+        {"Field", "size", "{\"fqn\":\"com.lib.Base.size\"}"},
+        {"Method", "owner", "{\"fqn\":\"com.lib.Base.owner\",\"type_fqn\":[\"com.lib.Right\"]}"},
+        {"Method", "getBoss",
+         "{\"fqn\":\"com.lib.Base.getBoss\",\"type_fqn\":[\"com.lib.Right\"]}"},
+        {"Method", "go", "{\"fqn\":\"com.lib.Right.go\"}"},
+        {"Method", "goWrong", "{\"fqn\":\"com.lib.Wrong.go\"}"}};
+    /* Sub has the parent's names, each as the other kind; Over is an overload. */
+    static const xref_def_t mid[] = {
+        {"Class", "Sub", "{\"fqn\":\"com.mid.Sub\",\"ext_bases\":[\"com.lib.Base\"]}"},
+        {"Field", "subId", "{\"fqn\":\"com.mid.Sub.id\"}"},
+        {"Method", "subSize", "{\"fqn\":\"com.mid.Sub.size\",\"param_count\":0}"},
+        {"Field", "owner", "{\"fqn\":\"com.mid.Sub.owner\",\"type_fqn\":[\"com.lib.Wrong\"]}"},
+        {"Field", "boss", "{\"fqn\":\"com.mid.Sub.boss\",\"type_fqn\":[\"com.lib.Wrong\"]}"},
+        {"Class", "Over", "{\"fqn\":\"com.mid.Over\",\"ext_bases\":[\"com.lib.Base\"]}"},
+        {"Method", "overId", "{\"fqn\":\"com.mid.Over.id\",\"param_count\":2}"}};
+    static const xref_def_t app[] = {
+        {"Class", "Real", "{\"fqn\":\"com.app.Real\",\"ext_bases\":[\"com.mid.Sub\"]}"},
+        {"Method", "realId", "{\"fqn\":\"com.app.Real.id\",\"param_count\":0}"},
+        {"Method", "calls", "{\"ext_calls\":[\"com.mid.Sub.id\",\"com.app.Real.id\"]}"},
+        {"Method", "either", "{\"ext_calls\":[\"com.mid.Over.id\"]}"},
+        {"Method", "own", "{\"ext_calls\":[\"com.app.Real.id\"]}"},
+        {"Method", "reads", "{\"ext_uses\":[\"com.mid.Sub.size\"]}"},
+        {"Method", "steps", "{\"ext_chains\":[\"go()@com.mid.Sub#owner()\"]}"},
+        {"Method", "getter", "{\"ext_chains\":[\"go()@com.mid.Sub#getBoss()\"]}"}};
+    const char *uri = getenv("CBM_TEST_NEO4J_URI");
+    const char *pw = getenv("CBM_TEST_NEO4J_PASSWORD");
+    ASSERT_TRUE(uri && uri[0]);
+    clear_neo4j_env();
+    char *dir = th_mktempdir("cbm_n4_kinds");
+    ASSERT_NOT_NULL(dir);
+    cbm_neo4j_config_t cfg;
+    char err[512];
+    ASSERT_EQ(cbm_neo4j_config_resolve(uri, NULL, pw, NULL, &cfg, err, sizeof(err)), 0);
+    ASSERT_EQ(xref_publish(dir, "kinds-lib", lib, 7, &cfg), 0);
+    ASSERT_EQ(xref_publish(dir, "kinds-mid", mid, 7, &cfg), 0);
+    ASSERT_EQ(xref_publish(dir, "kinds-app", app, 8, &cfg), 0);
+    char db[512];
+    snprintf(db, sizeof(db), "%s/kinds-lib.db", dir);
+
+    static const struct {
+        const char *name;
+        const char *callers;
+        const char *uses;
+        const char *overrides;
+    } want[] = {
+        /* Sub's field hides nothing and is no override. Nor is the overload:
+         * `over.id` may be the inherited one. */
+        {"com.lib.Base.id", "calls(com.mid.Sub.id),either(com.mid.Over.id),", "",
+         "realId(com.app.Real.id),"},
+        {"com.lib.Base.size", "", "reads(com.mid.Sub.size),", ""},
+        /* `owner()` is the inherited method, not Sub's field; and getBoss() is
+         * declared in the parent, so Lombok writes none for the field. */
+        {"com.lib.Right.go", "steps(com.lib.Right.go),getter(com.lib.Right.go),", "", ""},
+        {"com.lib.Wrong.go", "", "", ""},
+    };
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        cbm_neo4j_xref_t x;
+        char got[512];
+        ASSERT_EQ(cbm_neo4j_xref_uses(db, "kinds-lib", &want[i].name, 1, &x, err, sizeof(err)), 0);
+        xref_names(&x.callers, got, sizeof(got));
+        ASSERT_STR_EQ(got, want[i].callers);
+        xref_names(&x.uses, got, sizeof(got));
+        ASSERT_STR_EQ(got, want[i].uses);
+        xref_names(&x.overrides, got, sizeof(got));
+        ASSERT_STR_EQ(got, want[i].overrides);
+        ASSERT_FALSE(x.partial);
+        cbm_neo4j_xref_free(&x);
+    }
+
+    cbm_neo4j_t *conn = cbm_neo4j_connect(&cfg, err, sizeof(err));
+    ASSERT_NOT_NULL(conn);
+    static const char *const projects[] = {"kinds-lib", "kinds-mid", "kinds-app"};
+    for (int i = 0; i < 3; i++) {
+        ASSERT_EQ(cbm_neo4j_drop_project(conn, projects[i], err, sizeof(err)), 0);
+    }
+    cbm_neo4j_close(conn);
+    cbm_neo4j_config_wipe(&cfg);
+    th_rmtree(dir);
+    PASS();
+}
+
 TEST(neo4j_xref_full_names) {
     static const char *const good[] = {"com.acme.Order", "com.acme.Order.getId",
                                        "a.b_c.Order$Line.x1"};
@@ -2814,6 +2901,7 @@ SUITE(neo4j) {
         RUN_TEST(neo4j_live_external_refs_join_projects);
         RUN_TEST(neo4j_live_cross_repo_uses);
         RUN_TEST(neo4j_live_cross_repo_uses_without_a_call);
+        RUN_TEST(neo4j_live_cross_repo_methods_and_fields);
         RUN_TEST(neo4j_live_delta_matches_full);
         RUN_TEST(neo4j_live_delta_falls_back_safely);
         RUN_TEST(neo4j_live_list_files_matches_local);
