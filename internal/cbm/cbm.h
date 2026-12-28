@@ -715,12 +715,25 @@ typedef enum {
      *                            of them exists). With a reason, a project type:
      *                            only if that type has no such method itself.
      *   CBM_JAVA_NAME_INHERITED  <project type>.<method>, a method the type may
-     *                            inherit from another repository. */
+     *                            inherit from another repository.
+     * The same two for what is no call:
+     *   CBM_JAVA_USE_*    a type that is only named, or <type>.<field> read
+     *   CBM_JAVA_CHAIN_*  <type>#<step>...#<member>: a member of what the steps
+     *                     lead to, `com.lib.A#getB()#getC()` for a.getB().getC().
+     *                     Only the other repository says what getB() returns.
+     *   CBM_JAVA_TYPE_VARIABLE  callee_qn is a type variable of the class
+     *                     caller_qn, reason its bound as the source spells it. */
     CBM_RESOLVED_NAME_ONLY,
 } CBMResolvedKind;
 
 #define CBM_JAVA_NAME_EXTERNAL "lsp_external_name"
 #define CBM_JAVA_NAME_INHERITED "lsp_inherited_name"
+#define CBM_JAVA_USE_EXTERNAL "lsp_external_use"
+#define CBM_JAVA_USE_INHERITED "lsp_inherited_use"
+#define CBM_JAVA_CHAIN_EXTERNAL "lsp_external_chain"
+#define CBM_JAVA_CHAIN_INHERITED "lsp_inherited_chain"
+#define CBM_JAVA_CHAIN_STEP '#'
+#define CBM_JAVA_TYPE_VARIABLE "lsp_type_variable"
 
 // LSP-resolved invocation/reference: high-confidence type-aware resolution.
 typedef struct {

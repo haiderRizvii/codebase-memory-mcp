@@ -671,8 +671,8 @@ static const tool_def_t TOOLS[] = {
      "\"include_evidence\":{\"type\":\"boolean\",\"default\":false,"
      "\"description\":\"Add resolver class and confidence.\"},"
      "\"cross_repo\":{\"type\":\"boolean\",\"default\":false,"
-     "\"description\":\"Java, Neo4j: callers, subtypes and callees in ALL projects instead. "
-     "function_name may be a full name (com.x.Type.method).\"}},"
+     "\"description\":\"Java, Neo4j: callers, constant/type uses, overrides, subtypes, callees "
+     "in ALL projects. function_name: short or full (com.x.Type.member).\"}},"
      "\"required\":[\"function_name\",\"project\"]}"},
 
     {"get_code_snippet",
@@ -11426,6 +11426,11 @@ static void trace_recursion_json(yyjson_mut_doc *doc, yyjson_mut_val *root,
 
 /* ── trace_path cross_repo ──────────────────────────────────────── */
 
+static bool cross_repo_is_field(const cbm_node_t *node) {
+    return node->label &&
+           (strcmp(node->label, "Field") == 0 || strcmp(node->label, "Variable") == 0);
+}
+
 /* The full Java names behind function_name: itself, or the `fqn` of the nodes
  * it finds in the project. out also receives, for the callees, the names those
  * nodes call outside the project. Both arrays belong to the document. */
@@ -11452,20 +11457,37 @@ static yyjson_mut_doc *cross_repo_names(cbm_store_t *store, const char *project,
         nodes = NULL;
         cbm_store_find_nodes_by_qn_base(store, project, name, false, &nodes, &count);
     }
+    /* `log` is a field of many classes: when a method or type has the short name
+     * too, that is what is asked for. */
+    bool fields = full;
+    if (!full) {
+        fields = true;
+        for (int i = 0; i < count; i++) {
+            const char *props = nodes[i].properties_json; /* another language has no fqn */
+            bool java = props && strstr(props, "\"fqn\"");
+            fields = fields && (!java || cross_repo_is_field(&nodes[i]));
+        }
+    }
     for (int i = 0; i < count; i++) {
         const char *props = nodes[i].properties_json;
         yyjson_doc *pd = props ? yyjson_read(props, strlen(props), 0) : NULL;
         yyjson_val *root = yyjson_doc_get_root(pd);
         const char *fqn = yyjson_get_str(yyjson_obj_get(root, "fqn"));
-        if (fqn && (!full || strcmp(fqn, name) == 0)) {
+        if (fqn && (!full || strcmp(fqn, name) == 0) &&
+            (fields || !cross_repo_is_field(&nodes[i]))) {
             if (!full) {
                 yyjson_mut_arr_add_strcpy(doc, *targets, fqn);
             }
-            size_t at;
-            size_t max;
-            yyjson_val *callee;
-            yyjson_arr_foreach(yyjson_obj_get(root, "ext_calls"), at, max, callee) {
-                yyjson_mut_arr_add_strcpy(doc, *callees, yyjson_get_str(callee));
+            static const char *const keys[] = {"ext_calls", "ext_chains"};
+            for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+                size_t at;
+                size_t max;
+                yyjson_val *callee;
+                yyjson_arr_foreach(yyjson_obj_get(root, keys[k]), at, max, callee) {
+                    if (yyjson_is_str(callee)) {
+                        yyjson_mut_arr_add_strcpy(doc, *callees, yyjson_get_str(callee));
+                    }
+                }
             }
         }
         yyjson_doc_free(pd);
@@ -11573,8 +11595,8 @@ static char *trace_cross_repo(cbm_store_t *store, const char *project, const cha
         result = cbm_mcp_text_result("out of memory", true);
     } else if (target_count == 0) {
         result = cbm_mcp_text_result(
-            "No Java type or method of this project has that name. Pass the full name "
-            "(com.x.Type.method) to search every project; it needs no node of its own, "
+            "No Java type or member of this project has that name. Pass the full name "
+            "(com.x.Type.member) to search every project; it needs no node of its own, "
             "so a generated getter works too.",
             true);
     } else if (target_count > CROSS_REPO_MAX_TARGETS) {
@@ -11602,16 +11624,26 @@ static char *trace_cross_repo(cbm_store_t *store, const char *project, const cha
         }
         bool ok = true;
         if (inbound) {
-            ok = cross_repo_section(&sb, "callers", &uses.callers, include_tests, limit);
-            if (uses.subtypes.row_count > 0) {
-                ok =
-                    cross_repo_section(&sb, "subtypes", &uses.subtypes, include_tests, limit) && ok;
+            const struct {
+                const char *key;
+                const cbm_cypher_result_t *rows;
+            } sections[] = {{"callers", &uses.callers},
+                            {"uses", &uses.uses},
+                            {"overrides", &uses.overrides},
+                            {"subtypes", &uses.subtypes}};
+            for (size_t i = 0; i < sizeof(sections) / sizeof(sections[0]); i++) {
+                /* callers also when there are none: that is an answer */
+                if (i == 0 || sections[i].rows->row_count > 0) {
+                    ok = cross_repo_section(&sb, sections[i].key, sections[i].rows, include_tests,
+                                            limit) &&
+                         ok;
+                }
             }
         }
         if (outbound) {
             ok = cross_repo_section(&sb, "callees", &defs, include_tests, limit) && ok;
         }
-        if (uses.partial) {
+        if (uses.partial || defs.truncated) {
             cbm_tree_scalar_bool(&sb, "partial", true);
         }
         cbm_tree_scalar_str(&sb, "note",

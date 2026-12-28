@@ -51,6 +51,9 @@
 /* Forward declarations ─────────────────────────────────────────────── */
 
 static void java_resolve_calls_in_node(JavaLSPContext *ctx, TSNode node);
+static void java_note_header(JavaLSPContext *ctx, TSNode decl);
+static void java_note_type_variables(JavaLSPContext *ctx, TSNode decl);
+static const char *java_bound_of(JavaLSPContext *ctx, const char *type);
 static void java_process_class_decl(JavaLSPContext *ctx, TSNode node);
 static void process_method_decl(JavaLSPContext *ctx, TSNode node, const char *class_qn,
                                 const char *super_qn);
@@ -1788,6 +1791,19 @@ static void java_bind_params(JavaLSPContext *ctx, TSNode method) {
         }
         TSNode pname = ts_node_child_by_field_name(p, "name", 4);
         TSNode ptype = ts_node_child_by_field_name(p, "type", 4);
+        if (strcmp(pk, "spread_parameter") == 0) { /* `T... xs`: a type, a declarator */
+            TSNode declarator = child_by_kind(p, "variable_declarator");
+            pname = ts_node_is_null(declarator)
+                        ? pname
+                        : ts_node_child_by_field_name(declarator, "name", 4);
+            for (uint32_t k = 0; ts_node_is_null(ptype) && k < ts_node_named_child_count(p); k++) {
+                TSNode c = ts_node_named_child(p, k);
+                const char *ck = ts_node_type(c);
+                if (strcmp(ck, "modifiers") != 0 && strcmp(ck, "variable_declarator") != 0) {
+                    ptype = c;
+                }
+            }
+        }
         if (ts_node_is_null(pname))
             continue;
         char *pn = java_node_text(ctx, pname);
@@ -1825,6 +1841,8 @@ static void process_method_decl(JavaLSPContext *ctx, TSNode node, const char *cl
     ctx->current_scope = cbm_scope_push(ctx->arena, saved_scope);
 
     java_bind_params(ctx, node);
+    java_note_type_variables(ctx, node);
+    java_note_header(ctx, node);
 
     /* Bind `this` (only matters indirectly — `this` is a syntactic node, not
      * an identifier). */
@@ -1865,25 +1883,9 @@ static void process_constructor_decl(JavaLSPContext *ctx, TSNode node, const cha
     ctx->enclosing_super_qn = super_qn;
     ctx->current_scope = cbm_scope_push(ctx->arena, saved_scope);
 
-    TSNode params = ts_node_child_by_field_name(node, "parameters", 10);
-    if (!ts_node_is_null(params)) {
-        uint32_t n = ts_node_named_child_count(params);
-        for (uint32_t i = 0; i < n; i++) {
-            TSNode p = ts_node_named_child(params, i);
-            if (strcmp(ts_node_type(p), "formal_parameter") != 0)
-                continue;
-            TSNode pname = ts_node_child_by_field_name(p, "name", 4);
-            TSNode ptype = ts_node_child_by_field_name(p, "type", 4);
-            if (ts_node_is_null(pname))
-                continue;
-            char *pn = java_node_text(ctx, pname);
-            if (!pn)
-                continue;
-            const CBMType *pt =
-                ts_node_is_null(ptype) ? cbm_type_unknown() : java_parse_type_node(ctx, ptype);
-            cbm_scope_bind(ctx->current_scope, pn, pt);
-        }
-    }
+    java_bind_params(ctx, node);
+    java_note_type_variables(ctx, node);
+    java_note_header(ctx, node);
 
     TSNode body = ts_node_child_by_field_name(node, "body", 4);
     if (!ts_node_is_null(body))
@@ -1940,9 +1942,13 @@ static TSNode java_type_declaration_body(TSNode node) {
  * takes from outside the project; edges inside the project come from the
  * textual pass, as before. */
 static void java_walk_class_level(JavaLSPContext *ctx, TSNode class_node, const char *class_qn) {
-    static const char *const kinds[] = {"field_declaration",  "constant_declaration",
-                                        "static_initializer", "block",
-                                        "enum_constant",      "compact_constructor_declaration"};
+    static const char *const kinds[] = {"field_declaration",
+                                        "constant_declaration",
+                                        "static_initializer",
+                                        "block",
+                                        "enum_constant",
+                                        "compact_constructor_declaration",
+                                        "annotation_type_element_declaration"};
     TSNode raw = ts_node_child_by_field_name(class_node, "body", 4);
     if (ts_node_is_null(raw) || !ctx->registry || !ctx->registry->fallback) {
         return;
@@ -1953,6 +1959,8 @@ static void java_walk_class_level(JavaLSPContext *ctx, TSNode class_node, const 
     bool saved_names = ctx->names_only;
     ctx->enclosing_method_qn = class_qn;
     ctx->names_only = true;
+    java_note_type_variables(ctx, class_node);
+    java_note_header(ctx, class_node);
     for (int b = 0; b < body_count; b++) {
         uint32_t n = ts_node_named_child_count(bodies[b]);
         for (uint32_t i = 0; i < n; i++) {
@@ -2244,15 +2252,38 @@ static void java_emit_name(JavaLSPContext *ctx, const char *strategy, const char
     cbm_resolvedcall_push(ctx->resolved_calls, ctx->arena, rc);
 }
 
-static void java_emit_member_name(JavaLSPContext *ctx, const char *strategy, const char *type,
-                                  const char *member) {
-    java_emit_name(ctx, strategy,
-                   member ? cbm_arena_sprintf(ctx->arena, "%s.%s", type, member) : type, NULL);
+/* What a name-only row says about a type, and of which member. */
+typedef struct {
+    const char *external;  /* strategy for a type outside the project */
+    const char *inherited; /* for a project type that may inherit the member */
+    char sep;              /* between type and member */
+    const char *member;    /* NULL: the type itself */
+} JavaNameForm;
+
+static JavaNameForm java_call_form(const char *member) {
+    return (JavaNameForm){CBM_JAVA_NAME_EXTERNAL, CBM_JAVA_NAME_INHERITED, '.', member};
+}
+
+static JavaNameForm java_use_form(const char *member) {
+    return (JavaNameForm){CBM_JAVA_USE_EXTERNAL, CBM_JAVA_USE_INHERITED, '.', member};
+}
+
+static JavaNameForm java_chain_form(const char *steps) {
+    return (JavaNameForm){CBM_JAVA_CHAIN_EXTERNAL, CBM_JAVA_CHAIN_INHERITED, CBM_JAVA_CHAIN_STEP,
+                          steps};
+}
+
+static void java_emit_form(JavaLSPContext *ctx, const char *strategy, const char *type,
+                           JavaNameForm form) {
+    java_emit_name(
+        ctx, strategy,
+        form.member ? cbm_arena_sprintf(ctx->arena, "%s%c%s", type, form.sep, form.member) : type,
+        NULL);
 }
 
 /* `name` in every package the file imports on demand, except those where the
  * project declares it. */
-static void java_emit_on_demand_names(JavaLSPContext *ctx, const char *name, const char *member) {
+static void java_emit_on_demand_names(JavaLSPContext *ctx, const char *name, JavaNameForm form) {
     for (int i = 0; i < ctx->import_count; i++) {
         const char *target = ctx->import_target_qns[i];
         if (ctx->import_kinds[i] != CBM_JAVA_IMPORT_ON_DEMAND || !target ||
@@ -2261,42 +2292,43 @@ static void java_emit_on_demand_names(JavaLSPContext *ctx, const char *name, con
         }
         const char *type = cbm_arena_sprintf(ctx->arena, "%s.%s", target, name);
         if (!java_declared_type(ctx, type)) {
-            java_emit_member_name(ctx, CBM_JAVA_NAME_EXTERNAL, type, member);
+            java_emit_form(ctx, form.external, type, form);
         }
     }
 }
 
-/* `type` may be java_on_demand_library_type's first of several packages: name
- * the type in the others too. javac refuses a file where two of them have it. */
-static void java_emit_twins(JavaLSPContext *ctx, const char *type, const char *member) {
-    size_t start = java_type_offset(type);
-    const char *name = type + start;
-    if (start == 0 ||
-        java_import_spelled(ctx, cbm_arena_strndup(ctx->arena, name, strcspn(name, ".")))) {
-        return;
-    }
+/* `type` may be java_on_demand_library_type's first of several packages (or, for
+ * `import x.Outer.*`, outer types): name the type in the others too. javac
+ * refuses a file where two of them have it. */
+static void java_emit_twins(JavaLSPContext *ctx, const char *type, JavaNameForm form) {
+    size_t imported = 0; /* the longest on-demand import that type is in */
     for (int i = 0; i < ctx->import_count; i++) {
         const char *target = ctx->import_target_qns[i];
-        if (ctx->import_kinds[i] == CBM_JAVA_IMPORT_ON_DEMAND && target &&
-            strlen(target) == start - 1 && strncmp(target, type, start - 1) == 0) {
-            java_emit_on_demand_names(ctx, name, member);
-            return;
+        size_t n = target ? strlen(target) : 0;
+        if (ctx->import_kinds[i] == CBM_JAVA_IMPORT_ON_DEMAND && n > imported &&
+            strncmp(target, type, n) == 0 && type[n] == '.' &&
+            isupper((unsigned char)type[n + 1])) {
+            imported = n;
         }
+    }
+    const char *name = type + imported + 1;
+    if (imported > 0 &&
+        !java_import_spelled(ctx, cbm_arena_strndup(ctx->arena, name, strcspn(name, ".")))) {
+        java_emit_on_demand_names(ctx, name, form);
     }
 }
 
-/* A use of `type` (its `member`, or its constructor when NULL) that got no
- * target in the project: keep the names it can have outside. A project type has
- * none, but may inherit the member. Cross-file runs only: they know every type
- * of the project. */
-static void java_emit_outside(JavaLSPContext *ctx, const char *type, const char *member) {
+/* `type` (or its member) got no target in the project: keep the names it can
+ * have outside. A project type has none, but may inherit the member. Cross-file
+ * runs only: they know every type of the project. */
+static void java_emit_outside_form(JavaLSPContext *ctx, const char *type, JavaNameForm form) {
     if (!type || !ctx->registry || !ctx->registry->fallback) {
         return;
     }
     const CBMRegisteredType *rt = java_declared_type(ctx, type);
     if (rt) {
-        if (member && java_is_project_type(rt)) {
-            java_emit_member_name(ctx, CBM_JAVA_NAME_INHERITED, rt->qualified_name, member);
+        if (form.member && java_is_project_type(rt)) {
+            java_emit_form(ctx, form.inherited, rt->qualified_name, form);
         }
         return;
     }
@@ -2304,35 +2336,43 @@ static void java_emit_outside(JavaLSPContext *ctx, const char *type, const char 
         /* No import names it: the file's own package, in another repository,
          * or a package that the project and a library share. */
         if (ctx->package_name && ctx->package_name[0]) {
-            java_emit_member_name(ctx, CBM_JAVA_NAME_EXTERNAL,
-                                  cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->package_name, type),
-                                  member);
+            java_emit_form(ctx, form.external,
+                           cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->package_name, type), form);
         }
-        java_emit_on_demand_names(ctx, type, member);
+        java_emit_on_demand_names(ctx, type, form);
     } else if (!java_is_path_qn(ctx, type) && islower((unsigned char)type[0]) &&
                java_type_offset(type) > 0) {
-        java_emit_member_name(ctx, CBM_JAVA_NAME_EXTERNAL, type, member);
-        java_emit_twins(ctx, type, member);
+        java_emit_form(ctx, form.external, type, form);
+        java_emit_twins(ctx, type, form);
     }
 }
 
-/* A bare call `mname()` that no type around declares: a parent class in another
- * repository may, else an `import static x.*`. Which one is known once the
- * project's parent chain is (pass_external_refs.c). */
-static void java_emit_inherited(JavaLSPContext *ctx, const char *mname) {
+/* A call of type's member (NULL: its constructor). */
+static void java_emit_outside(JavaLSPContext *ctx, const char *type, const char *member) {
+    java_emit_outside_form(ctx, type, java_call_form(member));
+}
+
+/* A bare `mname()` or field name that no type around declares: a parent class in
+ * another repository may, else an `import static x.*`. Which one is known once
+ * the project's parent chain is (pass_external_refs.c). */
+static void java_emit_inherited(JavaLSPContext *ctx, JavaNameForm form) {
     if (!ctx->registry || !ctx->registry->fallback || ctx->enclosing_class_depth == 0) {
         return;
     }
+    for (int i = ctx->inner_base_count - 1; i >= 0; i--) {
+        java_emit_outside_form(ctx, ctx->inner_bases[i], form);
+    }
     for (int i = ctx->enclosing_class_depth - 1; i >= 0; i--) {
-        java_emit_member_name(ctx, CBM_JAVA_NAME_INHERITED, ctx->enclosing_class_stack[i], mname);
+        java_emit_form(ctx, form.inherited, ctx->enclosing_class_stack[i], form);
     }
     const char *own = ctx->enclosing_class_stack[ctx->enclosing_class_depth - 1];
     for (int i = 0; i < ctx->import_count; i++) {
         const char *target = ctx->import_target_qns[i];
         if (ctx->import_kinds[i] == CBM_JAVA_IMPORT_STATIC_OD && target &&
             !java_is_jdk_name(target) && !java_declared_type(ctx, target)) {
-            java_emit_name(ctx, CBM_JAVA_NAME_EXTERNAL,
-                           cbm_arena_sprintf(ctx->arena, "%s.%s", target, mname), own);
+            java_emit_name(ctx, form.external,
+                           cbm_arena_sprintf(ctx->arena, "%s%c%s", target, form.sep, form.member),
+                           own);
         }
     }
 }
@@ -2541,6 +2581,431 @@ static const char *java_type_spelled_by(JavaLSPContext *ctx, TSNode expr) {
                : NULL;
 }
 
+/* ── Uses that are no call ──────────────────────────────────────────
+ *
+ * A constant read, a type that is only named (a parameter, a cast, a catch), and
+ * a member reached through a value whose type another repository declares. None
+ * of them has an edge; pass_external_refs.c keeps their names. Cross-file runs
+ * only: they know every type of the project. */
+
+static bool java_notes_uses(const JavaLSPContext *ctx) {
+    return ctx->registry && ctx->registry->fallback && ctx->resolved_calls &&
+           ctx->enclosing_method_qn;
+}
+
+/* False when this method or class has noted the same spelling already. */
+static bool java_use_is_new(JavaLSPContext *ctx, const char *spelled) {
+    if (ctx->use_memo_owner != ctx->enclosing_method_qn) {
+        ctx->use_memo_owner = ctx->enclosing_method_qn;
+        ctx->use_memo_count = 0;
+    }
+    int filled = ctx->use_memo_count < JAVA_USE_MEMO ? ctx->use_memo_count : JAVA_USE_MEMO;
+    for (int i = 0; i < filled; i++) {
+        if (strcmp(ctx->use_memo[i], spelled) == 0) {
+            return false;
+        }
+    }
+    ctx->use_memo[ctx->use_memo_count++ % JAVA_USE_MEMO] = spelled;
+    return true;
+}
+
+static bool java_is_one_of(const char *name, const char *const *list) {
+    for (int i = 0; list[i]; i++) {
+        if (strcmp(list[i], name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The type a name spells: `Task`, `Outer.Inner`, `com.lib.Task`. */
+static void java_note_type(JavaLSPContext *ctx, TSNode node) {
+    /* java.lang types java_resolve_type_name does not list. */
+    static const char *const lang[] = {
+        "var",         "Override", "Deprecated", "SuppressWarnings", "FunctionalInterface",
+        "SafeVarargs", NULL};
+    char *text = java_node_text(ctx, node);
+    if (!text || java_is_one_of(text, lang) || !java_use_is_new(ctx, text)) {
+        return;
+    }
+    size_t head_len = strcspn(text, ".");
+    const char *type = text;
+    if (!text[head_len] || isupper((unsigned char)text[0])) {
+        const char *head = java_resolve_type_name(
+            ctx, text[head_len] ? cbm_arena_strndup(ctx->arena, text, head_len) : text);
+        if (head) {
+            type = cbm_arena_sprintf(ctx->arena, "%s%s", head, text + head_len);
+        }
+    }
+    if (!java_bound_of(ctx, type)) { /* a type variable: its bound is noted where it is declared */
+        java_emit_outside_form(ctx, type, java_use_form(NULL));
+    }
+}
+
+/* True for the type of a call or field that no project type answers to: a simple
+ * name, or one the registry could only put in the package of the file that
+ * declares the member (parse_param_text_full). Its imports are not known here. */
+static bool java_is_foreign_spelling(const JavaLSPContext *ctx, TSNode expr, const char *type) {
+    const char *kind = ts_node_type(expr);
+    return type && (strcmp(kind, "method_invocation") == 0 || strcmp(kind, "field_access") == 0) &&
+           (!strchr(type, '.') ||
+            (java_is_path_qn(ctx, type) && !cbm_registry_lookup_type(ctx->registry, type)));
+}
+
+/* The type of the value (or the type itself) before the dot of `expr.member`.
+ * NULL when the file does not tell. */
+static const char *java_owner_type(JavaLSPContext *ctx, TSNode expr) {
+    if (strcmp(ts_node_type(expr), "super") == 0) {
+        return ctx->enclosing_super_qn;
+    }
+    const CBMType *t = java_eval_expr_type(ctx, expr);
+    const char *type = NULL;
+    if (t && t->kind == CBM_TYPE_NAMED) {
+        type = t->data.named.qualified_name;
+        const char *bound =
+            strcmp(ts_node_type(expr), "identifier") == 0 ? java_bound_of(ctx, type) : NULL;
+        type = bound ? bound : type;
+    } else if (t && t->kind == CBM_TYPE_TEMPLATE) {
+        type = t->data.template_type.template_name;
+    } else {
+        return java_type_spelled_by(ctx, expr);
+    }
+    return java_is_foreign_spelling(ctx, expr, type) ? NULL : type;
+}
+
+/* The class outside the project that `import static x.Type.name` names. */
+static const char *java_static_import_owner(JavaLSPContext *ctx, const char *name) {
+    for (int i = java_import_first(ctx, name); i >= 0; i = java_import_next(ctx, name, i)) {
+        const char *target = ctx->import_target_qns[i];
+        const char *dot = target ? strrchr(target, '.') : NULL;
+        if (ctx->import_kinds[i] == CBM_JAVA_IMPORT_STATIC && dot) {
+            return cbm_arena_strndup(ctx->arena, target, (size_t)(dot - target));
+        }
+    }
+    return NULL;
+}
+
+/* What these return is the JDK's: a chain through or to one of them leads to no
+ * type of another repository. By name, as the type is not known: a `toString` of
+ * its own is given up for the many of java.lang. */
+static bool java_leads_to_jdk(const char *member) {
+    static const char *const names[] = {
+        "equals",   "equalsIgnoreCase", "hashCode",    "toString",    "getClass",    "trim",
+        "length",   "substring",        "startsWith",  "endsWith",    "charAt",      "compareTo",
+        "intValue", "longValue",        "doubleValue", "toUpperCase", "toLowerCase", NULL};
+    return java_is_one_of(member, names);
+}
+
+/* An expression of a type only another repository knows, as the type it starts
+ * from and the steps from there: `a.getB().c` is A and "getB()#c". NULL when it
+ * is no such expression. *bare: it starts from a bare name, so from any class
+ * around may have it, not only the one returned. */
+static const char *java_chain_of(JavaLSPContext *ctx, TSNode expr, const char **steps, bool *bare,
+                                 int depth) {
+    enum { MAX_STEPS = 16 };
+    const char *kind = ts_node_is_null(expr) ? "" : ts_node_type(expr);
+    if (depth >= MAX_STEPS) {
+        return NULL;
+    }
+    if (strcmp(kind, "parenthesized_expression") == 0) {
+        return java_chain_of(ctx, ts_node_named_child(expr, 0), steps, bare, depth + 1);
+    }
+    if (strcmp(kind, "array_access") == 0) {
+        return java_chain_of(ctx, ts_node_child_by_field_name(expr, "array", 5), steps, bare,
+                             depth + 1);
+    }
+    if (strcmp(kind, "ternary_expression") == 0) { /* both sides have the type */
+        return java_chain_of(ctx, ts_node_child_by_field_name(expr, "consequence", 11), steps, bare,
+                             depth + 1);
+    }
+    bool call = strcmp(kind, "method_invocation") == 0;
+    bool access = strcmp(kind, "field_access") == 0;
+    if (!call && !access && strcmp(kind, "identifier") != 0) {
+        return NULL;
+    }
+    TSNode name_node = call     ? ts_node_child_by_field_name(expr, "name", 4)
+                       : access ? ts_node_child_by_field_name(expr, "field", 5)
+                                : expr;
+    char *name = ts_node_is_null(name_node) ? NULL : java_node_text(ctx, name_node);
+    if (!name || java_leads_to_jdk(name)) {
+        return NULL;
+    }
+    const char *step = call ? cbm_arena_sprintf(ctx->arena, "%s()", name) : name;
+    TSNode obj = call || access ? ts_node_child_by_field_name(expr, "object", 6) : (TSNode){0};
+    const char *owner = NULL;
+    if (!ts_node_is_null(obj)) {
+        owner = java_owner_type(ctx, obj);
+        const char *before = NULL;
+        if (!owner) {
+            owner = java_chain_of(ctx, obj, &before, bare, depth + 1);
+            step = owner
+                       ? cbm_arena_sprintf(ctx->arena, "%s%c%s", before, CBM_JAVA_CHAIN_STEP, step)
+                       : step;
+        }
+        if (before) {
+            *steps = step;
+            return owner;
+        }
+    } else if (!call && cbm_scope_contains(ctx->current_scope, name)) {
+        return NULL; /* a variable whose type is not known */
+    } else {
+        owner = java_static_import_owner(ctx, name);
+        *bare = !owner;
+        owner = owner ? owner : ctx->enclosing_class_qn; /* its own, or inherited */
+    }
+    if (!owner || java_is_jdk_name(owner)) {
+        return NULL;
+    }
+    *steps = step;
+    return owner;
+}
+
+/* `member`, a method when called, of a value that java_chain_of can name. */
+static void java_emit_chain(JavaLSPContext *ctx, TSNode expr, const char *member, bool call) {
+    const char *steps = NULL;
+    bool bare = false;
+    const char *owner = java_notes_uses(ctx) && !java_leads_to_jdk(member)
+                            ? java_chain_of(ctx, expr, &steps, &bare, 0)
+                            : NULL;
+    if (!owner) {
+        return;
+    }
+    JavaNameForm form = java_chain_form(cbm_arena_sprintf(
+        ctx->arena, "%s%c%s%s", steps, CBM_JAVA_CHAIN_STEP, member, call ? "()" : ""));
+    if (bare) {
+        java_emit_inherited(ctx, form);
+    } else {
+        java_emit_outside_form(ctx, owner, form);
+    }
+}
+
+/* A bare name in an expression that no scope or class of the project has: a
+ * constant imported by name, or a field of a parent in another repository. */
+static void java_note_identifier(JavaLSPContext *ctx, TSNode node) {
+    char *name = java_node_text(ctx, node);
+    if (!name || java_is_type_spelling(name) || cbm_scope_contains(ctx->current_scope, name) ||
+        !java_use_is_new(ctx, name)) {
+        return;
+    }
+    const char *owner = java_static_import_owner(ctx, name);
+    if (owner) {
+        java_emit_outside_form(ctx, owner, java_use_form(name));
+        return;
+    }
+    for (int i = ctx->enclosing_class_depth - 1; i >= 0; i--) {
+        if (!cbm_type_is_unknown(
+                java_lookup_field_type(ctx, ctx->enclosing_class_stack[i], name))) {
+            return;
+        }
+    }
+    if (!isupper((unsigned char)name[0]) || !java_resolve_type_name(ctx, name)) {
+        java_emit_inherited(ctx, java_use_form(name));
+    }
+}
+
+/* `expr.field` read, or the qualified name of a type. True for the latter: its
+ * parts are no expressions. */
+static bool java_note_field_access(JavaLSPContext *ctx, TSNode node) {
+    const char *type = java_type_of_access(ctx, node);
+    if (type) {
+        java_emit_outside_form(ctx, type, java_use_form(NULL));
+        return true;
+    }
+    TSNode obj = ts_node_child_by_field_name(node, "object", 6);
+    TSNode field = ts_node_child_by_field_name(node, "field", 5);
+    char *name = ts_node_is_null(field) ? NULL : java_node_text(ctx, field);
+    if (!name || ts_node_is_null(obj) || strcmp(name, "length") == 0) {
+        return false;
+    }
+    const char *owner = java_owner_type(ctx, obj);
+    if (!owner) {
+        java_emit_chain(ctx, obj, name, false);
+    } else if (cbm_type_is_unknown(java_lookup_field_type(ctx, owner, name))) {
+        java_emit_outside_form(ctx, owner, java_use_form(name));
+    }
+    return false;
+}
+
+/* `case FOO:`: a constant of the enum the switch looks at, or any constant. */
+static void java_note_case(JavaLSPContext *ctx, TSNode node) {
+    char *name = java_node_text(ctx, node);
+    TSNode subject = ctx->switch_subject;
+    while (!ts_node_is_null(subject) &&
+           strcmp(ts_node_type(subject), "parenthesized_expression") == 0) {
+        subject = ts_node_named_child(subject, 0);
+    }
+    if (!name || ts_node_is_null(subject)) {
+        return;
+    }
+    const CBMType *t = java_eval_expr_type(ctx, subject);
+    bool named = t && t->kind == CBM_TYPE_NAMED;
+    const char *owner = named ? java_owner_type(ctx, subject) : NULL;
+    if (owner && !java_is_jdk_name(owner)) {
+        java_emit_outside_form(ctx, owner, java_use_form(name));
+        return;
+    }
+    if (named ? !owner : cbm_type_is_unknown(t)) {
+        java_emit_chain(ctx, subject, name, false);
+    }
+    java_note_identifier(ctx, node);
+}
+
+/* Whether child, an identifier under parent, is a value and not a name being
+ * declared, a label, or the member half of a selector. */
+static bool java_identifier_is_value(TSNode parent, TSNode child) {
+    static const char *const names_only[] = {"labeled_statement",        "break_statement",
+                                             "continue_statement",       "inferred_parameters",
+                                             "scoped_identifier",        "scoped_type_identifier",
+                                             "method_reference",         "type_pattern",
+                                             "record_pattern_component", "record_pattern",
+                                             "marker_annotation",        "annotation",
+                                             "package_declaration",      NULL};
+    static const char *const fields[] = {"name", "field", "key", "parameters"};
+    if (java_is_one_of(ts_node_type(parent), names_only)) {
+        return false;
+    }
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        TSNode named = ts_node_child_by_field_name(parent, fields[i], (uint32_t)strlen(fields[i]));
+        if (!ts_node_is_null(named) && ts_node_eq(named, child)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The uses in node itself; its children are walked after it. True when they
+ * need no walk. */
+static bool java_note_uses(JavaLSPContext *ctx, TSNode node, const char *kind) {
+    if (strcmp(kind, "type_identifier") == 0 || strcmp(kind, "scoped_type_identifier") == 0) {
+        java_note_type(ctx, node);
+        return true;
+    }
+    if (strcmp(kind, "field_access") == 0) {
+        return java_note_field_access(ctx, node);
+    }
+    if (strcmp(kind, "marker_annotation") == 0 || strcmp(kind, "annotation") == 0) {
+        TSNode name = ts_node_child_by_field_name(node, "name", 4);
+        if (!ts_node_is_null(name)) {
+            java_note_type(ctx, name);
+        }
+        return false;
+    }
+    bool label = strcmp(kind, "switch_label") == 0;
+    uint32_t n = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode c = ts_node_named_child(node, i);
+        if (strcmp(ts_node_type(c), "identifier") != 0) {
+            continue;
+        }
+        if (label) {
+            java_note_case(ctx, c);
+        } else if (java_identifier_is_value(node, c)) {
+            java_note_identifier(ctx, c);
+        }
+    }
+    return false;
+}
+
+/* The bound of a type variable is kept in the scope that declares it, under a
+ * name no variable has. */
+static char *java_bound_key(JavaLSPContext *ctx, const char *variable) {
+    return cbm_arena_sprintf(ctx->arena, "<%s>", variable);
+}
+
+/* BaseUser for the type U of a variable, inside `<U extends BaseUser>`. */
+static const char *java_bound_of(JavaLSPContext *ctx, const char *type) {
+    const char *dot = type ? strrchr(type, '.') : NULL;
+    if (!type || !ctx->registry || (dot && !java_is_path_qn(ctx, type)) ||
+        cbm_registry_lookup_type(ctx->registry, type)) {
+        return NULL;
+    }
+    const char *key = java_bound_key(ctx, dot ? dot + 1 : type);
+    if (!key || !cbm_scope_contains(ctx->current_scope, key)) {
+        return NULL;
+    }
+    const CBMType *t = cbm_scope_lookup(ctx->current_scope, key);
+    return t && t->kind == CBM_TYPE_NAMED      ? t->data.named.qualified_name
+           : t && t->kind == CBM_TYPE_TEMPLATE ? t->data.template_type.template_name
+                                               : NULL;
+}
+
+/* `<U extends BaseUser>` of a class or method: its members may return a U, and
+ * its variables have what a BaseUser has. */
+static void java_note_type_variables(JavaLSPContext *ctx, TSNode decl) {
+    TSNode params = child_by_kind(decl, "type_parameters");
+    uint32_t n =
+        ts_node_is_null(params) || !java_notes_uses(ctx) ? 0 : ts_node_named_child_count(params);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode param = ts_node_named_child(params, i);
+        TSNode bound = child_by_kind(param, "type_bound");
+        TSNode name = child_by_kind(param, "type_identifier");
+        if (ts_node_is_null(name)) {
+            name = child_by_kind(param, "identifier");
+        }
+        if (!ts_node_is_null(bound) && ts_node_named_child_count(bound) > 0 &&
+            !ts_node_is_null(name)) {
+            char *variable = java_node_text(ctx, name);
+            if (!variable) {
+                continue;
+            }
+            java_emit_name(ctx, CBM_JAVA_TYPE_VARIABLE, variable,
+                           java_node_text(ctx, ts_node_named_child(bound, 0)));
+            cbm_scope_bind(ctx->current_scope, java_bound_key(ctx, variable),
+                           java_parse_type_node(ctx, ts_node_named_child(bound, 0)));
+        }
+    }
+}
+
+/* Walk an expression whose parent is not walked: a bare name in it has nobody
+ * else to note it. */
+static void java_walk_value(JavaLSPContext *ctx, TSNode node) {
+    if (!ts_node_is_null(node) && strcmp(ts_node_type(node), "identifier") == 0 &&
+        java_notes_uses(ctx)) {
+        java_note_identifier(ctx, node);
+    }
+    java_resolve_calls_in_node(ctx, node);
+}
+
+/* The left side of `expr::name`: a value, or the type the reference is of. */
+static void java_note_reference(JavaLSPContext *ctx, TSNode mref) {
+    uint32_t n = ts_node_named_child_count(mref);
+    if (!java_notes_uses(ctx) || n < 2) {
+        return;
+    }
+    TSNode lhs = ts_node_named_child(mref, 0);
+    char *name = java_node_text(ctx, ts_node_named_child(mref, n - 1));
+    if (strcmp(ts_node_type(lhs), "identifier") == 0) {
+        java_note_identifier(ctx, lhs);
+    } else if (strcmp(ts_node_type(lhs), "super") != 0 && strcmp(ts_node_type(lhs), "this") != 0) {
+        java_resolve_calls_in_node(ctx, lhs);
+    }
+    if (name && !java_owner_type(ctx, lhs)) {
+        java_emit_chain(ctx, lhs, name, true);
+    }
+}
+
+/* The types and constants in what stands around a body: annotations, type
+ * parameters, parents, the return type, parameters, `throws`. */
+static void java_note_header(JavaLSPContext *ctx, TSNode decl) {
+    static const char *const kinds[] = {
+        "modifiers",          "type_parameters",   "superclass", "super_interfaces",
+        "extends_interfaces", "formal_parameters", "throws",     NULL};
+    if (!java_notes_uses(ctx)) {
+        return;
+    }
+    TSNode type = ts_node_child_by_field_name(decl, "type", 4);
+    if (!ts_node_is_null(type)) {
+        java_resolve_calls_in_node(ctx, type);
+    }
+    uint32_t n = ts_node_named_child_count(decl);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode c = ts_node_named_child(decl, i);
+        if (java_is_one_of(ts_node_type(c), kinds)) {
+            java_resolve_calls_in_node(ctx, c);
+        }
+    }
+}
+
 static void resolve_method_call(JavaLSPContext *ctx, TSNode call) {
     TSNode obj = ts_node_child_by_field_name(call, "object", 6);
     TSNode name_node = ts_node_child_by_field_name(call, "name", 4);
@@ -2629,7 +3094,7 @@ static void resolve_method_call(JavaLSPContext *ctx, TSNode call) {
         }
         /* Fall back to default: emit unresolved. */
         java_emit_unresolved(ctx, mname, "no_enclosing_class");
-        java_emit_inherited(ctx, mname);
+        java_emit_inherited(ctx, java_call_form(mname));
         return;
     }
 
@@ -2724,17 +3189,24 @@ static void resolve_method_call(JavaLSPContext *ctx, TSNode call) {
         if (!rt && java_receiver_is_external(ctx, recv_qn)) {
             java_emit_resolved(ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", recv_qn, mname),
                                "lsp_external", 0.90f);
-            java_emit_twins(ctx, recv_qn, mname);
+            java_emit_twins(ctx, recv_qn, java_call_form(mname));
             return;
         }
         java_emit_unresolved(ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", recv_qn, mname),
                              "no_method_match");
-        java_emit_outside(ctx, recv_qn, mname);
+        if (java_is_foreign_spelling(ctx, obj, recv_qn)) {
+            java_emit_chain(ctx, obj, mname, true);
+        } else {
+            const char *bound =
+                strcmp(ts_node_type(obj), "identifier") == 0 ? java_bound_of(ctx, recv_qn) : NULL;
+            java_emit_outside(ctx, bound ? bound : recv_qn, mname);
+        }
         return;
     }
 
     java_emit_unresolved(ctx, mname, "no_receiver_type");
     java_emit_outside(ctx, java_type_spelled_by(ctx, obj), mname);
+    java_emit_chain(ctx, obj, mname, true);
 }
 
 /* ── Functional-interface SAM table + lambda inference ──────────────
@@ -3096,7 +3568,7 @@ static uint32_t bind_lambda_args(JavaLSPContext *ctx, TSNode call_node,
                             }
                         }
                     }
-                    java_resolve_calls_in_node(ctx, body_node);
+                    java_walk_value(ctx, body_node);
                     ctx->current_scope = saved;
                     handled_mask |= ((uint32_t)1u << i);
                 }
@@ -3209,7 +3681,7 @@ static uint32_t bind_lambda_args(JavaLSPContext *ctx, TSNode call_node,
         }
 
         /* Walk the body in this enriched scope. */
-        java_resolve_calls_in_node(ctx, body_node);
+        java_walk_value(ctx, body_node);
 
         ctx->current_scope = saved;
         handled_mask |= ((uint32_t)1u << i);
@@ -3389,6 +3861,7 @@ static uint32_t bind_method_ref_args(JavaLSPContext *ctx, TSNode call_node,
         if (strcmp(ts_node_type(arg), "method_reference") != 0)
             continue;
         resolve_method_reference(ctx, arg, resolved, (int)i, recv_type);
+        java_note_reference(ctx, arg);
         handled |= ((uint32_t)1u << i);
     }
     return handled;
@@ -3472,6 +3945,123 @@ static void java_resolve_calls_in_node(JavaLSPContext *ctx, TSNode node) {
     ctx->walk_depth--;
 }
 
+/* The parameters of a lambda whose target type is not known are still names of
+ * its own, no fields of the class. */
+static void java_bind_lambda_names(JavaLSPContext *ctx, TSNode lambda) {
+    TSNode params = ts_node_child_by_field_name(lambda, "parameters", 10);
+    if (ts_node_is_null(params)) {
+        return;
+    }
+    ctx->current_scope = cbm_scope_push(ctx->arena, ctx->current_scope);
+    bool one = strcmp(ts_node_type(params), "identifier") == 0;
+    uint32_t n = one ? 1 : ts_node_named_child_count(params);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode p = one ? params : ts_node_named_child(params, i);
+        TSNode name = strcmp(ts_node_type(p), "identifier") == 0
+                          ? p
+                          : ts_node_child_by_field_name(p, "name", 4);
+        char *text = ts_node_is_null(name) ? NULL : java_node_text(ctx, name);
+        if (text && !cbm_scope_contains(ctx->current_scope, text)) {
+            cbm_scope_bind(ctx->current_scope, text, cbm_type_unknown());
+        }
+    }
+}
+
+/* Bind the variable of `x instanceof A a`, `case A a` or `case R(A a)`. */
+static void java_bind_pattern(JavaLSPContext *ctx, TSNode node, const char *kind) {
+    TSNode type = {0};
+    TSNode name = {0};
+    if (strcmp(kind, "instanceof_expression") == 0) {
+        type = ts_node_child_by_field_name(node, "right", 5);
+        name = ts_node_child_by_field_name(node, "name", 4);
+    } else if (strcmp(kind, "type_pattern") == 0 || strcmp(kind, "record_pattern_component") == 0) {
+        uint32_t n = ts_node_named_child_count(node);
+        type = n >= 2 ? ts_node_named_child(node, n - 2) : type;
+        name = n >= 2 ? ts_node_named_child(node, n - 1) : name;
+    }
+    char *text = ts_node_is_null(name) || strcmp(ts_node_type(name), "identifier") != 0
+                     ? NULL
+                     : java_node_text(ctx, name);
+    if (text) {
+        char *spelled = ts_node_is_null(type) ? NULL : java_node_text(ctx, type);
+        bool known = spelled && strcmp(spelled, "var") != 0;
+        cbm_scope_bind(ctx->current_scope, text,
+                       known ? java_parse_type_node(ctx, type) : cbm_type_unknown());
+    }
+}
+
+static TSNode java_without_parentheses(TSNode node) {
+    while (!ts_node_is_null(node) && strcmp(ts_node_type(node), "parenthesized_expression") == 0) {
+        node = ts_node_named_child(node, 0);
+    }
+    return node;
+}
+
+static bool java_mentions_pattern(JavaLSPContext *ctx, TSNode node) {
+    char *text = ts_node_is_null(node) ? NULL : java_node_text(ctx, node);
+    return text && strstr(text, "instanceof");
+}
+
+static bool java_has_operator(JavaLSPContext *ctx, TSNode node, const char *kind,
+                              const char *operator) {
+    if (ts_node_is_null(node) || strcmp(ts_node_type(node), kind) != 0) {
+        return false;
+    }
+    TSNode op = ts_node_child_by_field_name(node, "operator", 8);
+    char *text = ts_node_is_null(op) ? NULL : java_node_text(ctx, op);
+    return text && strcmp(text, operator) == 0;
+}
+
+/* Whether the variables of a pattern in the condition of `if` are gone after it.
+ * `if (!(o instanceof A a)) return;` leaves a behind, also as a part of `||`. */
+static bool java_pattern_ends_with_if(JavaLSPContext *ctx, TSNode node) {
+    static const char *const jumps[] = {"return_statement", "throw_statement", "break_statement",
+                                        "continue_statement", NULL};
+    TSNode last = ts_node_child_by_field_name(node, "consequence", 11);
+    while (!ts_node_is_null(last) && strcmp(ts_node_type(last), "block") == 0 &&
+           ts_node_named_child_count(last) > 0) {
+        last = ts_node_named_child(last, ts_node_named_child_count(last) - 1);
+    }
+    if (ts_node_is_null(last) || !java_is_one_of(ts_node_type(last), jumps)) {
+        return true;
+    }
+    TSNode part = java_without_parentheses(ts_node_child_by_field_name(node, "condition", 9));
+    while (!ts_node_is_null(part)) {
+        bool either = java_has_operator(ctx, part, "binary_expression", "||");
+        TSNode one =
+            either ? java_without_parentheses(ts_node_child_by_field_name(part, "right", 5)) : part;
+        if (java_has_operator(ctx, one, "unary_expression", "!") &&
+            java_mentions_pattern(ctx, one)) {
+            return false;
+        }
+        if (!either) {
+            break;
+        }
+        part = java_without_parentheses(ts_node_child_by_field_name(part, "left", 4));
+    }
+    return true;
+}
+
+/* In the body of `new Base() {...}`, or of a class declared inside a method, a
+ * bare name may come from its parent. */
+static void java_enter_inner_class(JavaLSPContext *ctx, TSNode body) {
+    TSNode decl = ts_node_parent(body);
+    const char *kind = ts_node_is_null(decl) ? "" : ts_node_type(decl);
+    const char *base = NULL;
+    if (strcmp(kind, "object_creation_expression") == 0) {
+        const CBMType *t = eval_object_creation(ctx, decl);
+        base = t && t->kind == CBM_TYPE_NAMED      ? t->data.named.qualified_name
+               : t && t->kind == CBM_TYPE_TEMPLATE ? t->data.template_type.template_name
+                                                   : NULL;
+    } else if (strcmp(kind, "class_declaration") == 0) {
+        base = class_super_qn(ctx, decl);
+    }
+    /* Deeper than JAVA_MAX_INNER_BASES: the names of that parent are left out. */
+    if (base && !java_is_jdk_name(base) && ctx->inner_base_count < JAVA_MAX_INNER_BASES) {
+        ctx->inner_bases[ctx->inner_base_count++] = base;
+    }
+}
+
 static void java_resolve_calls_in_node_inner(JavaLSPContext *ctx, TSNode node) {
     if (ts_node_is_null(node))
         return;
@@ -3483,7 +4073,8 @@ static void java_resolve_calls_in_node_inner(JavaLSPContext *ctx, TSNode node) {
      * directly using its lhs + name. */
     if (strcmp(kind, "method_reference") == 0) {
         resolve_method_reference(ctx, node, NULL, 0, NULL);
-        /* Don't recurse — the LHS is already evaluated by resolve_method_reference. */
+        /* The LHS is already evaluated by resolve_method_reference: its uses only. */
+        java_note_reference(ctx, node);
         return;
     }
 
@@ -3513,14 +4104,13 @@ static void java_resolve_calls_in_node_inner(JavaLSPContext *ctx, TSNode node) {
                 /* Walk receiver expression. */
                 TSNode obj = ts_node_child_by_field_name(node, "object", 6);
                 if (!ts_node_is_null(obj))
-                    java_resolve_calls_in_node(ctx, obj);
+                    java_walk_value(ctx, obj);
                 if (!ts_node_is_null(args_node)) {
                     uint32_t n = ts_node_named_child_count(args_node);
                     for (uint32_t i = 0; i < n; i++) {
                         if (handled & ((uint32_t)1u << i))
                             continue;
-                        TSNode c = ts_node_named_child(args_node, i);
-                        java_resolve_calls_in_node(ctx, c);
+                        java_walk_value(ctx, ts_node_named_child(args_node, i));
                     }
                 }
                 return;
@@ -3554,7 +4144,7 @@ static void java_resolve_calls_in_node_inner(JavaLSPContext *ctx, TSNode node) {
                      * class of the same short name is its target. The callee is
                      * the type itself, as for a synthesized constructor. */
                     java_emit_resolved(ctx, qn, "lsp_external", 0.90f);
-                    java_emit_twins(ctx, qn, NULL);
+                    java_emit_twins(ctx, qn, java_call_form(NULL));
                 } else {
                     /* No explicit constructor in the registry, so there is no
                      * `Class.Class` ctor node to point at. Resolve the `new Foo()`
@@ -3591,6 +4181,7 @@ static void java_resolve_calls_in_node_inner(JavaLSPContext *ctx, TSNode node) {
         CBMScope *saved = ctx->current_scope;
         ctx->current_scope = cbm_scope_push(ctx->arena, saved);
         java_bind_params(ctx, node);
+        java_note_header(ctx, node);
         java_resolve_calls_in_node(ctx, ts_node_child_by_field_name(node, "body", 4));
         ctx->current_scope = saved;
         return;
@@ -3603,10 +4194,46 @@ static void java_resolve_calls_in_node_inner(JavaLSPContext *ctx, TSNode node) {
     if (strcmp(kind, "block") == 0)
         return;
 
+    CBMScope *saved_scope = ctx->current_scope;
+    TSNode saved_subject = ctx->switch_subject;
+    int saved_bases = ctx->inner_base_count;
+    java_bind_pattern(ctx, node, kind);
+    bool pattern_if = strcmp(kind, "if_statement") == 0 &&
+                      java_mentions_pattern(ctx, ts_node_child_by_field_name(node, "condition", 9));
+    bool own_scope =
+        pattern_if || strcmp(kind, "switch_rule") == 0 || strcmp(kind, "class_body") == 0;
+    if (own_scope) {
+        ctx->current_scope = cbm_scope_push(ctx->arena, saved_scope);
+    }
+    if (strcmp(kind, "class_body") == 0) { /* its fields hide the variables around it */
+        for (uint32_t i = 0; i < ts_node_named_child_count(node); i++) {
+            TSNode c = ts_node_named_child(node, i);
+            if (strcmp(ts_node_type(c), "field_declaration") == 0) {
+                process_field_decl(ctx, c);
+            }
+        }
+        java_enter_inner_class(ctx, node);
+    }
+    if (java_notes_uses(ctx)) {
+        if (strcmp(kind, "switch_expression") == 0) {
+            ctx->switch_subject = ts_node_child_by_field_name(node, "condition", 9);
+        } else if (strcmp(kind, "lambda_expression") == 0) {
+            java_bind_lambda_names(ctx, node);
+        }
+        if (java_note_uses(ctx, node, kind)) {
+            return;
+        }
+    }
     uint32_t n = ts_node_named_child_count(node);
     for (uint32_t i = 0; i < n; i++) {
         TSNode c = ts_node_named_child(node, i);
         java_resolve_calls_in_node(ctx, c);
+    }
+    ctx->switch_subject = saved_subject;
+    ctx->inner_base_count = saved_bases;
+    if (pattern_if ? java_pattern_ends_with_if(ctx, node)
+                   : own_scope || strcmp(kind, "lambda_expression") == 0) {
+        ctx->current_scope = saved_scope;
     }
 }
 
